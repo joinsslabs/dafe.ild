@@ -8,32 +8,87 @@
 
 const fs = require("fs");
 const path = require("path");
-const { spawn } = require("child_process");
-const { createMp4FromJpegBuffer, createMultiClipMovieMp4 } = require("./mp4-muxer");
+const { spawn, spawnSync } = require("child_process");
+
+const { buildAnimatic } = require("./animatic-engine");
 
 let ffmpegPath = null;
-try {
-  ffmpegPath = require("ffmpeg-static");
-} catch (_) {
-  ffmpegPath = null;
+
+/** FFMPEG_PATH, then the bundled ffmpeg-static binary, then an `ffmpeg` already on PATH. */
+function getFfmpegBinary() {
+  if (ffmpegPath) return ffmpegPath;
+  let bundled = null;
+  try {
+    bundled = require("ffmpeg-static");
+  } catch (_) {}
+  for (const candidate of [process.env.FFMPEG_PATH, bundled]) {
+    if (candidate && fs.existsSync(candidate)) return (ffmpegPath = candidate);
+  }
+  if (spawnSync("ffmpeg", ["-version"], { windowsHide: true }).status === 0) return (ffmpegPath = "ffmpeg");
+  return null;
 }
 
-function getFfmpegBinary() {
-  if (ffmpegPath && fs.existsSync(ffmpegPath)) return ffmpegPath;
+/** Reads duration, frame size and audio presence of a media file (ffmpeg-static ships no ffprobe). */
+function probeMedia(file) {
+  const bin = getFfmpegBinary();
+  if (!bin) return Promise.reject(new Error("FFmpeg is not available"));
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, ["-hide_banner", "-i", file], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
+    let err = "";
+    child.stderr.on("data", (c) => (err += c));
+    child.on("error", reject);
+    child.on("close", () => {
+      const d = err.match(/Duration: (\d+):(\d+):([\d.]+)/);
+      const v = err.match(/Video: .*?\b(\d{2,5})x(\d{2,5})\b/);
+      if (!d || !v) return reject(new Error(`Not a readable video: ${path.basename(file)}`));
+      resolve({
+        durationSec: +d[1] * 3600 + +d[2] * 60 + +d[3],
+        width: +v[1],
+        height: +v[2],
+        hasAudio: /Stream #.*Audio:/.test(err)
+      });
+    });
+  });
+}
+
+let tmpCounter = 0;
+const tmpFor = (dest, ext = "mp4") => `${dest}.${process.pid}-${Date.now()}-${tmpCounter++}.tmp.${ext}`;
+/** Frame size for an aspect ratio; quality "master" is 1080p, anything else 720p. */
+function dimsFor(aspectRatio, quality) {
+  const [w, h] = aspectRatio === "9:16" ? [720, 1280] : aspectRatio === "1:1" ? [960, 960] : [1280, 720];
+  const k = quality === "master" ? 1.5 : 1;
+  return { w: w * k, h: h * k };
+}
+const fitFilter = (w, h) =>
+  `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p`;
+const H264 = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "160k", "-movflags", "+faststart"];
+
+/** Runs FFmpeg into a temp file and moves it into place only on success. */
+async function encodeTo(destMp4Path, args, timeoutMs) {
+  const tmp = tmpFor(destMp4Path);
   try {
-    const resolved = require("ffmpeg-static");
-    if (resolved && fs.existsSync(resolved)) {
-      ffmpegPath = resolved;
-      return ffmpegPath;
-    }
-  } catch (_) {}
-  return null;
+    await runFfmpeg([...args, tmp], timeoutMs);
+    atomicMove(tmp, destMp4Path);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+/** Long clips are one short seamless cycle repeated without re-encoding, so 5 minutes renders in seconds. */
+function planCycle(durationSec) {
+  const total = Math.max(1, Math.min(300, Number(durationSec) || 6));
+  const loops = Math.ceil(total / 20);
+  return { total, loops, cycleSec: total / loops };
+}
+
+async function repeatInto(cyclePath, destMp4Path, loops, total) {
+  await encodeTo(destMp4Path, ["-y", "-stream_loop", String(loops - 1), "-i", cyclePath, "-t", String(total), "-c", "copy", "-movflags", "+faststart"], 120000);
 }
 
 function runFfmpeg(args, timeoutMs = 120000) {
   const bin = getFfmpegBinary();
   if (!bin) {
-    return Promise.reject(new Error("ffmpeg-static binary not available"));
+    return Promise.reject(new Error("FFmpeg is not available. Run `npm install`, or set FFMPEG_PATH."));
   }
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
@@ -57,7 +112,9 @@ function runFfmpeg(args, timeoutMs = 120000) {
       if (code === 0) {
         resolve({ ok: true, stderr });
       } else {
-        reject(new Error(`FFmpeg exited with code ${code}: ${stderr.slice(-350)}`));
+        // The first complaint names the cause; the tail is only its consequences
+        const cause = stderr.split("\n").find((l) => /error|invalid|no such|not (match|found)|constant/i.test(l) && !/^\s*(lib|config)/.test(l));
+        reject(new Error(`FFmpeg failed (code ${code}): ${(cause || stderr.slice(-300)).trim()}`));
       }
     });
   });
@@ -77,7 +134,7 @@ function atomicMove(tmpPath, destPath) {
  * Analyzes prompt keywords and synthesizes matching stereo cinematic foley + score with ZERO gabble.
  */
 function buildCinematicAudioLavfi(durationSec = 8, promptText = "") {
-  const d = Math.max(4, Math.min(30, Number(durationSec || 8)));
+  const d = Math.max(1, Math.min(30, Number(durationSec || 8)));
   const p = String(promptText || "").toLowerCase();
 
   // Base warm cinematic drone (A1 55Hz + E2 82.5Hz) shaped by smooth envelope
@@ -109,77 +166,37 @@ function buildCinematicAudioLavfi(durationSec = 8, promptText = "") {
 }
 
 /**
- * Takes a raw AI Diffusion Video (.mp4 from LTX-Video / Wan / Fal / HF), extracts a high-res .jpg thumbnail,
- * normalizes resolution to 1280x720 24fps H.264 (yuv420p) + Stereo AAC audio so all clips play and stitch seamlessly!
+ * Normalizes a video returned by an AI provider to 24fps H.264 + stereo AAC at the scene's aspect
+ * ratio and extracts a thumbnail. The provider's own audio is kept; silent videos get a synthesized bed.
  */
 async function processRawDiffusionVideo({
   rawMp4Path,
   destMp4Path,
   destJpgPath,
-  lutId = "kodak-2383",
+  lutId = "arri-logc3",
   aspectRatio = "2.39:1",
+  quality,
   prompt = ""
 }) {
-  const bin = getFfmpegBinary();
-  if (!bin) {
-    if (rawMp4Path !== destMp4Path) fs.copyFileSync(rawMp4Path, destMp4Path);
-    return { destMp4Path, destJpgPath: null };
-  }
-
-  // 1. Extract a crisp keyframe thumbnail (.jpg) from the generated video
-  if (destJpgPath) {
-    try {
-      const tmpJpg = `${destJpgPath}.${Date.now()}.tmp.jpg`;
-      await runFfmpeg(["-y", "-ss", "0.25", "-i", rawMp4Path, "-frames:v", "1", "-q:v", "2", tmpJpg], 25000);
-      atomicMove(tmpJpg, destJpgPath);
-    } catch (_) {}
-  }
-
-  // 2. Remux & normalize with Stereo AAC audio and faststart so HTML5 <video> and movie stitcher work 100% reliably
-  const tmpMp4 = `${destMp4Path}.${Date.now()}.tmp.mp4`;
-  const lutFilter = buildLutFilter(lutId, aspectRatio, 720);
-  try {
-    await runFfmpeg(
-      [
-        "-y",
-        "-i", rawMp4Path,
-        "-f", "lavfi",
-        "-i", buildCinematicAudioLavfi(15, prompt),
-        "-vf", `scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=24,${lutFilter},format=yuv420p`,
-        "-map", "0:v:0",
-        "-map", "1:a:0",
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-crf", "21",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "160k",
-        "-shortest",
-        "-movflags", "+faststart",
-        tmpMp4
-      ],
-      60000
-    );
-    atomicMove(tmpMp4, destMp4Path);
-  } catch (_) {
-    try { if (fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch (__) {}
-    if (rawMp4Path !== destMp4Path) fs.copyFileSync(rawMp4Path, destMp4Path);
-  } finally {
-    if (rawMp4Path !== destMp4Path) {
-      try { if (fs.existsSync(rawMp4Path)) fs.unlinkSync(rawMp4Path); } catch (_) {}
-    }
-  }
-
-  return { destMp4Path, destJpgPath };
+  const info = await probeMedia(rawMp4Path);
+  const { w, h } = dimsFor(aspectRatio, quality);
+  const args = ["-y", "-i", rawMp4Path];
+  if (!info.hasAudio) args.push("-f", "lavfi", "-i", buildCinematicAudioLavfi(Math.min(30, info.durationSec), prompt));
+  args.push(
+    "-vf", `${fitFilter(w, h)},${buildLutFilter(lutId, aspectRatio, h)},format=yuv420p`,
+    "-map", "0:v:0", "-map", info.hasAudio ? "0:a:0" : "1:a:0", "-af", "apad",
+    "-t", String(info.durationSec), ...H264
+  );
+  await encodeTo(destMp4Path, args, 180000);
+  if (rawMp4Path !== destMp4Path) fs.rmSync(rawMp4Path, { force: true });
+  if (destJpgPath) await extractThumbnail(destMp4Path, destJpgPath);
+  return { destMp4Path, destJpgPath, durationSec: info.durationSec };
 }
 
-/**
- * Builds an FFmpeg camera tracking & framing filter with ZERO static image zoom.
- * Per user mandate: NEVER fall back to 2D image zoom at any time. Keeps z='1.0' fixed scale.
- */
-function buildZoompanFilter(cameraStack = [], framesPerSegment = 72, width = 1280, height = 720, segIdx = 0) {
-  // Fast 1280x720 cinema framing without expensive 1080p zoompan/per-frame noise so CPU encoding finishes in ~3s
-  return `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24`;
+async function extractThumbnail(mp4Path, jpgPath, atSec = 0.25) {
+  const tmp = tmpFor(jpgPath, "jpg");
+  await runFfmpeg(["-y", "-ss", String(atSec), "-i", mp4Path, "-frames:v", "1", "-q:v", "3", tmp], 25000);
+  atomicMove(tmp, jpgPath);
 }
 
 function buildLutFilter(lutId = "kodak-2383", aspectRatio = "2.39:1", height = 720) {
@@ -202,264 +219,188 @@ function buildLutFilter(lutId = "kodak-2383", aspectRatio = "2.39:1", height = 7
 }
 
 /**
- * Encodes a REAL 24fps H.264 (yuv420p) + Stereo AAC .MP4 video file from 1 or more AI keyframe images
- * using atomic .tmp.mp4 file replacement.
+ * Encodes one still image, or a cross-fade between several (first frame -> last frame), as an MP4.
+ * Stills are held, never zoomed.
  */
 async function encodeRealH264Mp4FromFrames({
   framePaths = [],
   destMp4Path,
   durationSec = 8,
-  cameraStack = ["dolly-in", "orbit-360"],
   lutId = "kodak-2383",
   aspectRatio = "2.39:1",
+  quality,
   prompt = ""
 }) {
-  const validPaths = framePaths.filter((p) => p && fs.existsSync(p));
-  if (validPaths.length === 0) {
-    throw new Error("No valid keyframe images found for FFmpeg encoding");
+  const frames = framePaths.filter((p) => p && fs.existsSync(p));
+  if (frames.length === 0) throw new Error("No valid keyframe images found for encoding");
+  const { w, h } = dimsFor(aspectRatio, quality);
+  // A single held frame can repeat; a transition must play once across the full length.
+  const { total, loops, cycleSec } = frames.length === 1 ? planCycle(durationSec) : { ...planCycle(durationSec), loops: 1, cycleSec: planCycle(durationSec).total };
+  const fade = frames.length > 1 ? Math.min(2, total / (frames.length * 2)) : 0;
+  const seg = (cycleSec + fade * (frames.length - 1)) / frames.length;
+  const args = ["-y"];
+  frames.forEach((p) => args.push("-loop", "1", "-framerate", "24", "-t", seg.toFixed(3), "-i", p));
+  args.push("-f", "lavfi", "-i", buildCinematicAudioLavfi(Math.min(30, cycleSec), prompt));
+  const filters = frames.map((_, i) => `[${i}:v]${fitFilter(w, h)},settb=AVTB[v${i}]`);
+  let label = "v0";
+  for (let i = 1; i < frames.length; i++) {
+    filters.push(`[${label}][v${i}]xfade=transition=fade:duration=${fade.toFixed(3)}:offset=${(i * (seg - fade)).toFixed(3)}[x${i}]`);
+    label = `x${i}`;
   }
-
-  const bin = getFfmpegBinary();
-  if (!bin) {
-    const buf = fs.readFileSync(validPaths[0]);
-    return createMp4FromJpegBuffer(buf, destMp4Path, { durationSec });
-  }
-
-  const dims =
-    aspectRatio === "9:16"
-      ? { w: 720, h: 1280 }
-      : aspectRatio === "1:1"
-      ? { w: 960, h: 960 }
-      : { w: 1280, h: 720 };
-
-  const renderSec = Math.min(10, Math.max(5, Number(durationSec || 6)));
-  const fps = 24;
-  const lutFilter = buildLutFilter(lutId, aspectRatio, dims.h);
-  const tmpMp4 = `${destMp4Path}.${Date.now()}.tmp.mp4`;
-
+  filters.push(`[${label}]${buildLutFilter(lutId, aspectRatio, h)},format=yuv420p[vout]`);
+  args.push("-filter_complex", filters.join(";"), "-map", "[vout]", "-map", `${frames.length}:a`, "-af", `aloop=loop=-1:size=${Math.round(Math.min(30, cycleSec) * 44100)}`, "-t", cycleSec.toFixed(3), ...H264);
+  const cyclePath = loops > 1 ? tmpFor(destMp4Path, "cycle.mp4") : destMp4Path;
   try {
-    if (validPaths.length === 1) {
-      const totalFrames = Math.round(renderSec * fps);
-      const zp = buildZoompanFilter(cameraStack, totalFrames, dims.w, dims.h, 0);
-      const vf = `${zp},${lutFilter},format=yuv420p`;
-
-      const args = [
-        "-y",
-        "-loop", "1",
-        "-i", validPaths[0],
-        "-f", "lavfi",
-        "-i", buildCinematicAudioLavfi(renderSec, prompt),
-        "-vf", vf,
-        "-t", String(renderSec),
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-crf", "22",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "160k",
-        "-shortest",
-        "-movflags", "+faststart",
-        tmpMp4
-      ];
-
-      await runFfmpeg(args, 90000);
-      atomicMove(tmpMp4, destMp4Path);
-      return { destMp4Path, encodedWith: "ffmpeg-h264-aac", durationSec: renderSec };
-    }
-
-    const numSegs = validPaths.length;
-    const fadeDur = 0.7;
-    const segSec = Math.max(2.5, (renderSec + fadeDur * (numSegs - 1)) / numSegs);
-    const segFrames = Math.round(segSec * fps);
-
-    const inputs = [];
-    validPaths.forEach((p) => {
-      inputs.push("-loop", "1", "-t", String(segSec), "-i", p);
-    });
-    inputs.push(
-      "-f", "lavfi",
-      "-i", buildCinematicAudioLavfi(renderSec, prompt)
-    );
-
-    const filterParts = [];
-    for (let i = 0; i < numSegs; i++) {
-      const zp = buildZoompanFilter(cameraStack, segFrames, dims.w, dims.h, i);
-      filterParts.push(`[${i}:v]${zp},settb=AVTB,fps=24,format=yuv420p[v${i}]`);
-    }
-
-    let prevLabel = "v0";
-    for (let i = 1; i < numSegs; i++) {
-      const outLabel = i === numSegs - 1 ? "vmerged" : `vx${i}`;
-      const offset = +(i * (segSec - fadeDur)).toFixed(2);
-      filterParts.push(
-        `[${prevLabel}][v${i}]xfade=transition=fade:duration=${fadeDur}:offset=${offset}[${outLabel}]`
-      );
-      prevLabel = outLabel;
-    }
-
-    filterParts.push(`[${prevLabel}]${lutFilter},format=yuv420p[vout]`);
-
-    const args = [
-      "-y",
-      ...inputs,
-      "-filter_complex", filterParts.join(";"),
-      "-map", "[vout]",
-      "-map", `${numSegs}:a`,
-      "-t", String(renderSec),
-      "-c:v", "libx264",
-      "-preset", "ultrafast",
-      "-crf", "22",
-      "-pix_fmt", "yuv420p",
-      "-c:a", "aac",
-      "-b:a", "128k",
-      "-shortest",
-      "-movflags", "+faststart",
-      tmpMp4
-    ];
-
-    await runFfmpeg(args, 120000);
-    atomicMove(tmpMp4, destMp4Path);
-    return { destMp4Path, encodedWith: "ffmpeg-multikeyframe-h264-aac", durationSec: renderSec };
-  } catch (err) {
-    try { if (fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch (_) {}
-    throw err;
-  }
-}
-
-async function encodeFallbackH264Mp4({ destMp4Path, durationSec = 6, aspectRatio = "2.39:1", lutId = "kodak-2383" }) {
-  const bin = getFfmpegBinary();
-  if (!bin) {
-    throw new Error("ffmpeg-static binary not available");
-  }
-  const dims = aspectRatio === "9:16" ? { w: 720, h: 1280 } : aspectRatio === "1:1" ? { w: 960, h: 960 } : { w: 1280, h: 720 };
-  const renderSec = Math.min(8, Math.max(4, Number(durationSec || 5)));
-  const lutFilter = buildLutFilter(lutId, aspectRatio, dims.h);
-  const tmpMp4 = `${destMp4Path}.${Date.now()}.tmp.mp4`;
-  const args = [
-    "-y",
-    "-f", "lavfi",
-    "-i", `color=c=0x0b0f19:size=${dims.w}x${dims.h}:rate=24:duration=${renderSec}`,
-    "-f", "lavfi",
-    "-i", buildCinematicAudioLavfi(renderSec),
-    "-vf", `${lutFilter},format=yuv420p`,
-    "-t", String(renderSec),
-    "-c:v", "libx264",
-    "-preset", "ultrafast",
-    "-crf", "23",
-    "-pix_fmt", "yuv420p",
-    "-c:a", "aac",
-    "-b:a", "160k",
-    "-shortest",
-    "-movflags", "+faststart",
-    tmpMp4
-  ];
-  await runFfmpeg(args, 60000);
-  atomicMove(tmpMp4, destMp4Path);
-  return { destMp4Path, encodedWith: "ffmpeg-lavfi-h264-aac", durationSec: renderSec };
-}
-
-/**
- * Stitches multiple real H.264 .MP4 clips into a single Full Movie .MP4 using FFmpeg
- */
-async function stitchRealH264MovieMp4({ clipMp4Paths = [], destMp4Path, rendersDir }) {
-  const valid = clipMp4Paths.filter((p) => p && fs.existsSync(p) && fs.statSync(p).size > 1000);
-  if (valid.length === 0) {
-    throw new Error("No valid MP4 files found to stitch");
-  }
-
-  const bin = getFfmpegBinary();
-  if (!bin) {
-    throw new Error("ffmpeg-static binary not available for movie stitching");
-  }
-
-  const listFilePath = path.join(rendersDir, `concat-${Date.now()}.txt`);
-  const tmpMp4 = `${destMp4Path}.${Date.now()}.tmp.mp4`;
-  const listContent = valid
-    .map((p) => `file '${p.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`)
-    .join("\n");
-  fs.writeFileSync(listFilePath, listContent, "utf8");
-
-  try {
-    await runFfmpeg(
-      [
-        "-y",
-        "-f", "concat",
-        "-safe", "0",
-        "-i", listFilePath,
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-crf", "22",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "128k",
-        "-movflags", "+faststart",
-        tmpMp4
-      ],
-      120000
-    );
-    atomicMove(tmpMp4, destMp4Path);
+    await encodeTo(cyclePath, args, 60000 + cycleSec * 2000);
+    if (loops > 1) await repeatInto(cyclePath, destMp4Path, loops, total);
   } finally {
-    try { fs.unlinkSync(listFilePath); } catch (_) {}
-    try { if (fs.existsSync(tmpMp4)) fs.unlinkSync(tmpMp4); } catch (_) {}
+    if (loops > 1) fs.rmSync(cyclePath, { force: true });
   }
+  return { destMp4Path, durationSec: total };
+}
 
-  return { destMp4Path, clipsStitched: valid.length };
+/** Renders the local, non-AI animatic preview for a prompt (see animatic-engine.js). */
+async function encodeAnimaticMp4({
+  destMp4Path,
+  destJpgPath = null,
+  durationSec = 6,
+  aspectRatio = "2.39:1",
+  quality,
+  lutId = "kodak-2383",
+  prompt = "",
+  cameraStack = [],
+  cameraIntensity = 0.85,
+  vfxId = "none",
+  hasCharacter = false,
+  seed = 1
+}) {
+  const { w, h } = dimsFor(aspectRatio, quality);
+  const { total, loops, cycleSec } = planCycle(durationSec);
+  const scene = buildAnimatic({ prompt, width: w, height: h, cycleSec, loops, cameraStack, cameraIntensity, vfxId, hasCharacter, seed });
+  const cyclePath = loops > 1 ? tmpFor(destMp4Path, "cycle.mp4") : destMp4Path;
+  try {
+    await encodeTo(cyclePath, [
+      "-y", ...scene.inputs,
+      "-f", "lavfi", "-i", buildCinematicAudioLavfi(cycleSec, prompt),
+      "-filter_complex", `${scene.filters.join(";")};[${scene.label}]${buildLutFilter(lutId, aspectRatio, h)},format=yuv420p[vout]`,
+      "-map", "[vout]", "-map", `${scene.inputCount}:a`, "-af", "apad", "-t", cycleSec.toFixed(3), ...H264
+    ], 180000);
+    if (loops > 1) await repeatInto(cyclePath, destMp4Path, loops, total);
+  } finally {
+    scene.cleanup();
+    if (loops > 1) fs.rmSync(cyclePath, { force: true });
+  }
+  if (destJpgPath) await extractThumbnail(destMp4Path, destJpgPath, Math.min(1, total / 2));
+  return { destMp4Path, durationSec: total };
+}
+
+const XFADES = {
+  crossfade: "fade",
+  "cross-dissolve": "fade",
+  "whip-stitch": "slideleft",
+  "flash-frame": "fadewhite",
+  wipeleft: "wipeleft",
+  wiperight: "wiperight",
+  circleopen: "circleopen"
+};
+
+/**
+ * Joins clips into one movie, honouring each clip's trimIn/trimOut and the transition into it.
+ * clips: [{ path, trimIn?, trimOut?, transition? }]
+ */
+async function stitchRealH264MovieMp4({ clips = [], destMp4Path }) {
+  if (clips.length === 0) throw new Error("No clips to stitch");
+  const infos = await Promise.all(clips.map((c) => probeMedia(c.path)));
+  const { width: w, height: h } = infos[0];
+  const args = ["-y"];
+  const filters = [];
+  const lengths = clips.map((clip, i) => {
+    const full = infos[i].durationSec;
+    const start = Math.min(Math.max(0, Number(clip.trimIn) || 0), Math.max(0, full - 0.5));
+    const end = Math.min(Number(clip.trimOut) || full, full);
+    const len = Math.max(0.5, end - start);
+    args.push("-ss", start.toFixed(3), "-t", len.toFixed(3), "-i", clip.path);
+    filters.push(`[${i}:v]${fitFilter(w, h)},tpad=stop_mode=clone:stop_duration=1,trim=duration=${len.toFixed(3)},setpts=PTS-STARTPTS,fps=24,settb=AVTB[v${i}]`);
+    const source = infos[i].hasAudio ? `[${i}:a]` : "anullsrc=r=44100:cl=stereo,";
+    filters.push(`${source}aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,apad,atrim=duration=${len.toFixed(3)},asetpts=PTS-STARTPTS[a${i}]`);
+    return len;
+  });
+  let total = lengths[0];
+  let [v, a] = ["v0", "a0"];
+  for (let i = 1; i < clips.length; i++) {
+    const effect = XFADES[clips[i].transition];
+    const overlap = effect ? Math.min(0.6, lengths[i] / 3, lengths[i - 1] / 3) : 0;
+    if (effect) {
+      filters.push(`[${v}][v${i}]xfade=transition=${effect}:duration=${overlap.toFixed(3)}:offset=${(total - overlap).toFixed(3)}[vj${i}]`);
+      filters.push(`[${a}][a${i}]acrossfade=d=${overlap.toFixed(3)}[aj${i}]`);
+    } else {
+      filters.push(`[${v}][${a}][v${i}][a${i}]concat=n=2:v=1:a=1[vc${i}][aj${i}]`, `[vc${i}]fps=24,settb=AVTB[vj${i}]`);
+    }
+    total += lengths[i] - overlap;
+    [v, a] = [`vj${i}`, `aj${i}`];
+  }
+  args.push("-filter_complex", filters.join(";"), "-map", `[${v}]`, "-map", `[${a}]`, ...H264);
+  await encodeTo(destMp4Path, args, 120000 + total * 2000);
+  return { destMp4Path, clipsStitched: clips.length, totalDurationSec: (await probeMedia(destMp4Path)).durationSec };
 }
 
 /**
- * Real 9:16 vertical crop (center crop, scaled to 1080x1920) of an existing MP4.
+ * Replaces only [startSec, endSec] of a clip with new footage. The picture outside the window and
+ * the whole original soundtrack are kept.
  */
+async function spliceSegmentMp4({ baseMp4Path, segmentMp4Path, startSec, endSec, destMp4Path }) {
+  const base = await probeMedia(baseMp4Path);
+  const window = (endSec - startSec).toFixed(3);
+  const fit = fitFilter(base.width, base.height);
+  const parts = [];
+  const labels = [];
+  if (startSec > 0) {
+    parts.push(`[0:v]trim=0:${startSec},setpts=PTS-STARTPTS,${fit}[head]`);
+    labels.push("[head]");
+  }
+  parts.push(`[1:v]${fit},tpad=stop_mode=clone:stop_duration=${window},trim=duration=${window},setpts=PTS-STARTPTS[patch]`);
+  labels.push("[patch]");
+  if (endSec < base.durationSec - 0.05) {
+    parts.push(`[0:v]trim=start=${endSec},setpts=PTS-STARTPTS,${fit}[tail]`);
+    labels.push("[tail]");
+  }
+  parts.push(`${labels.join("")}concat=n=${labels.length}:v=1:a=0[vout]`);
+  await encodeTo(destMp4Path, [
+    "-y", "-i", baseMp4Path, "-i", segmentMp4Path,
+    "-filter_complex", parts.join(";"),
+    "-map", "[vout]", "-map", "0:a?", ...H264
+  ], 120000 + base.durationSec * 2000);
+}
+
+/** Real 9:16 vertical crop (center crop, scaled to 1080x1920) of an existing MP4. */
 async function cropToVerticalMp4({ srcMp4Path, destMp4Path }) {
-  if (!fs.existsSync(srcMp4Path)) throw new Error("Source MP4 not found");
-  const tmpMp4 = `${destMp4Path}.${Date.now()}.tmp.mp4`;
-  await runFfmpeg([
+  const info = await probeMedia(srcMp4Path);
+  await encodeTo(destMp4Path, [
     "-y", "-i", srcMp4Path,
     "-vf", "crop='min(iw,ih*9/16)':ih,scale=1080:1920,setsar=1",
-    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
-    "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
-    tmpMp4
-  ], 120000);
-  atomicMove(tmpMp4, destMp4Path);
+    ...H264, "-preset", "veryfast", "-crf", "20"
+  ], 120000 + info.durationSec * 3000);
   return { destMp4Path };
 }
 
-/**
- * Real trailer: takes a short slice from each clip, normalizes to 1280x720/24fps/stereo,
- * and concatenates into one MP4 capped at totalSec.
- */
+/** Real trailer: an equal slice of each clip, joined into one MP4 of at most totalSec. */
 async function buildTrailerMp4({ clipMp4Paths = [], destMp4Path, totalSec = 15 }) {
-  const valid = clipMp4Paths.filter((p) => p && fs.existsSync(p) && fs.statSync(p).size > 1000);
-  if (valid.length === 0) throw new Error("No valid clips for trailer");
-  const per = Math.max(1, totalSec / valid.length);
-  const args = ["-y"];
-  valid.forEach((p) => args.push("-t", per.toFixed(2), "-i", p));
-  const parts = [];
-  valid.forEach((_, i) => {
-    parts.push(`[${i}:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p[v${i}]`);
-    parts.push(`[${i}:a]aformat=sample_rates=44100:channel_layouts=stereo[a${i}]`);
-  });
-  const ins = valid.map((_, i) => `[v${i}][a${i}]`).join("");
-  parts.push(`${ins}concat=n=${valid.length}:v=1:a=1[vout][aout]`);
-  const tmpMp4 = `${destMp4Path}.${Date.now()}.tmp.mp4`;
-  args.push(
-    "-filter_complex", parts.join(";"),
-    "-map", "[vout]", "-map", "[aout]",
-    "-t", String(totalSec),
-    "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
-    "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart",
-    tmpMp4
-  );
-  await runFfmpeg(args, 180000);
-  atomicMove(tmpMp4, destMp4Path);
-  return { destMp4Path, clipsUsed: valid.length };
+  const paths = clipMp4Paths.filter((p) => p && fs.existsSync(p)).slice(0, totalSec);
+  if (paths.length === 0) throw new Error("No valid clips for trailer");
+  const per = totalSec / paths.length;
+  await stitchRealH264MovieMp4({ clips: paths.map((p) => ({ path: p, trimOut: per, transition: "cut" })), destMp4Path });
+  return { destMp4Path, clipsUsed: paths.length };
 }
 
 module.exports = {
   getFfmpegBinary,
+  probeMedia,
+  extractThumbnail,
   processRawDiffusionVideo,
   encodeRealH264Mp4FromFrames,
-  encodeFallbackH264Mp4,
+  encodeAnimaticMp4,
   stitchRealH264MovieMp4,
+  spliceSegmentMp4,
   cropToVerticalMp4,
   buildTrailerMp4
 };

@@ -208,7 +208,7 @@
                   <polygon points="5 4 15 12 5 20 5 4" /><line x1="19" y1="5" x2="19" y2="19" />
                 </svg>
               </button>
-              <div class="timecode-display" id="timecodeDisplay">00:00:00 / 00:05:00</div>
+              <div class="timecode-display" id="timecodeDisplay">00:00:00 / 00:00:10</div>
             </div>
 
             <div class="scene-stream-ticker" id="compiledPromptTicker">Ready</div>
@@ -217,12 +217,12 @@
           <!-- Inline Surgical Frame-Range Retake Bar (Solves Black-Box Full Re-Renders) -->
           <div id="surgicalRetakeBar" class="surgical-retake-bar hidden">
             <span class="surgical-label">Surgical Frame Retake (Keep Seed &amp; Camera Locked):</span>
-            <input type="number" id="retakeStartSec" class="studio-input" value="4" min="0" max="295" style="width:64px;" title="Start second" />
+            <input type="number" id="retakeStartSec" class="studio-input" value="2" step="0.5" min="0" max="295" style="width:64px;" title="Start second" />
             <span>to</span>
-            <input type="number" id="retakeEndSec" class="studio-input" value="12" min="1" max="300" style="width:64px;" title="End second" />
+            <input type="number" id="retakeEndSec" class="studio-input" value="5" step="0.5" min="1" max="300" style="width:64px;" title="End second" />
             <span>sec:</span>
             <input type="text" id="retakeInstructionInput" class="studio-input" style="flex:1;" placeholder="Describe local fix (e.g., 'Fix right hand holding chronometer, keep background locked')" value="Fix hand grip on holographic artifact with strict 5-finger anatomy" />
-            <button class="btn-primary" id="applySurgicalRetakeBtn">Patch Segment ($0)</button>
+            <button class="btn-primary" id="applySurgicalRetakeBtn">Patch Segment</button>
           </div>
         </div>
 
@@ -367,12 +367,13 @@
                 <span class="capsule-label">Duration</span>
                 <select id="durationSelect" class="pill-select">
                   <option value="5">5 sec</option>
+                  <option value="10" selected>10 sec</option>
                   <option value="15">15 sec</option>
                   <option value="30">30 sec</option>
                   <option value="60">1 min (60s)</option>
                   <option value="120">2 min (120s)</option>
                   <option value="180">3 min (180s)</option>
-                  <option value="300" selected>5 min (300s)</option>
+                  <option value="300">5 min (300s)</option>
                 </select>
               </div>
 
@@ -380,8 +381,8 @@
               <div class="capsule-select-pill" title="Toggle between ultra-fast Draft storyboard vs Master Cinema 1080p output">
                 <span class="capsule-label">Grade</span>
                 <select id="renderQualitySelect" class="pill-select">
-                  <option value="master" selected>⭐ Master (1080p Cinema)</option>
-                  <option value="draft">⚡ Draft (Fast 720p)</option>
+                  <option value="draft" selected>⚡ Draft (Fast 720p)</option>
+                  <option value="master">⭐ Master (1080p Cinema)</option>
                 </select>
               </div>
             </div>
@@ -411,7 +412,7 @@
           <div class="inline-token-bar" id="inlineTokenBar" style="margin-top:8px;padding:8px 12px;border-radius:8px;background:rgba(16,185,129,0.06);border:1px solid rgba(16,185,129,0.22);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
             <div style="display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--text-secondary);">
               <span style="color:#10b981;font-weight:700;">⚡ Drop Cloud GPU Token Here:</span>
-              <span id="inlineTokenStatusBadge" style="font-size:10.5px;padding:2px 7px;border-radius:99px;background:rgba(255,255,255,0.06);color:var(--text-tertiary);font-family:var(--font-mono);">No token saved (Anonymous 60s/day)</span>
+              <span id="inlineTokenStatusBadge" style="font-size:10.5px;padding:2px 7px;border-radius:99px;background:rgba(255,255,255,0.06);color:var(--text-tertiary);font-family:var(--font-mono);">No token saved: previews only once the free quota is used</span>
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex:1;min-width:260px;max-width:520px;">
               <input

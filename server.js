@@ -26,19 +26,25 @@ const {
   performStitchFullMovie,
   performScriptToFullMovie,
   performSurgicalSceneRetake,
+  renderClip,
+  saveTimelineArrangement,
+  clampDuration,
   loadState,
-  saveState
+  saveState,
+  updateState
 } = require("./mcp-server");
-const {
-  RENDERS_DIR,
-  executeRealGeneration,
-  generateFreeKeylessAiFrameAndMp4,
-  probeExternalMcpServer
-} = require("./ai-engine");
-const { encodeRealH264Mp4FromFrames, cropToVerticalMp4, buildTrailerMp4 } = require("./ffmpeg-engine");
+const { renderAnimaticPreview, probeExternalMcpServer } = require("./ai-engine");
+const { cropToVerticalMp4, buildTrailerMp4, getFfmpegBinary } = require("./ffmpeg-engine");
+const { RENDERS_DIR } = require("./paths");
 const https = require("https");
 
 const PORT = process.env.PORT || 3456;
+// The API can delete scenes, spend provider credits and start local MCP commands, and it has no
+// login, so it listens on this computer only unless HOST says otherwise.
+const HOST = process.env.HOST || "127.0.0.1";
+const LOOPBACK = /^(localhost|127(\.\d+){3}|\[?::1\]?)$/i;
+const IS_LOCAL_ONLY = LOOPBACK.test(HOST);
+const hostnameOf = (hostHeader = "") => hostHeader.replace(/:\d+$/, "");
 const PUBLIC_DIR = path.join(__dirname, "public");
 
 const MIME_TYPES = {
@@ -59,38 +65,47 @@ function sendJson(res, statusCode, payload) {
   if (res.headersSent) return;
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization"
+    "Content-Type": "application/json; charset=utf-8"
   });
   res.end(body);
 }
 
+const httpError = (statusCode, message) => Object.assign(new Error(message), { statusCode });
+
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
-    let raw = "";
+    const chunks = [];
+    let size = 0;
     req.on("data", (chunk) => {
-      raw += chunk;
-      if (raw.length > 50 * 1024 * 1024) {
-        reject(new Error("Payload too large"));
+      size += chunk.length;
+      if (size > 50 * 1024 * 1024) {
+        reject(httpError(413, "Payload too large"));
+        req.pause();
+        return;
       }
+      chunks.push(chunk);
     });
     req.on("end", () => {
-      if (!raw) return resolve({});
+      if (!size) return resolve({});
       try {
-        resolve(JSON.parse(raw));
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (!body || typeof body !== "object") throw new Error("not an object");
+        resolve(body);
       } catch (e) {
-        reject(new Error("Invalid JSON body"));
+        reject(httpError(400, "Invalid JSON body"));
       }
     });
     req.on("error", reject);
   });
 }
 
+const DEMO_SEC = 8;
+
 function ensureInitialDemoClips() {
   const state = loadState();
-  if (state.generations && state.generations.length > 0) return state;
+  // Only on first run: an emptied library stays empty
+  if (state.demoSeeded || state.generations.length > 0) return state;
+  state.demoSeeded = true;
 
   const demo1 = compileDirectorPrompt({
     prompt: "Cyberpunk rain-slicked alley in Neo-Tokyo at night, neon reflections rippling in wet asphalt puddles as detective Kaelen inspects a glowing holographic clue",
@@ -142,7 +157,7 @@ function ensureInitialDemoClips() {
       modelId: demo1.model.id,
       modelName: demo1.model.name,
       tier: demo1.model.tier,
-      costUsd: demo1.model.costPerClipUsd,
+      costUsd: 0,
       cameraStack: demo1.selectedCameras.map((c) => ({ id: c.id, name: c.name, vec: c.vec })),
       cameraIntensity: 0.88,
       lens: demo1.lens,
@@ -150,10 +165,11 @@ function ensureInitialDemoClips() {
       vfx: demo1.vfx,
       soul: demo1.soul,
       dialogueText: "The signal originates beneath Sector Nine.",
-      durationSec: 300,
+      durationSec: DEMO_SEC,
       aspectRatio: "2.39:1",
       status: "completed",
-      providerUsed: "Dafeild Free AI + Google Flow MP4 Engine ($0.00)"
+      providerUsed: "Local animatic preview (not AI video)",
+      isPreview: true
     },
     {
       id: "clip-demo-2",
@@ -164,7 +180,7 @@ function ensureInitialDemoClips() {
       modelId: demo2.model.id,
       modelName: demo2.model.name,
       tier: demo2.model.tier,
-      costUsd: demo2.model.costPerClipUsd,
+      costUsd: 0,
       cameraStack: demo2.selectedCameras.map((c) => ({ id: c.id, name: c.name, vec: c.vec })),
       cameraIntensity: 0.92,
       lens: demo2.lens,
@@ -172,10 +188,11 @@ function ensureInitialDemoClips() {
       vfx: demo2.vfx,
       soul: demo2.soul,
       dialogueText: "",
-      durationSec: 180,
+      durationSec: DEMO_SEC,
       aspectRatio: "16:9",
       status: "completed",
-      providerUsed: "Dafeild + Google Flow Gemini Omni 1.2 Flash ($0.04)"
+      providerUsed: "Local animatic preview (not AI video)",
+      isPreview: true
     },
     {
       id: "clip-demo-3",
@@ -186,7 +203,7 @@ function ensureInitialDemoClips() {
       modelId: demo3.model.id,
       modelName: demo3.model.name,
       tier: demo3.model.tier,
-      costUsd: demo3.model.costPerClipUsd,
+      costUsd: 0,
       cameraStack: demo3.selectedCameras.map((c) => ({ id: c.id, name: c.name, vec: c.vec })),
       cameraIntensity: 0.95,
       lens: demo3.lens,
@@ -194,10 +211,11 @@ function ensureInitialDemoClips() {
       vfx: demo3.vfx,
       soul: demo3.soul,
       dialogueText: "",
-      durationSec: 300,
+      durationSec: DEMO_SEC,
       aspectRatio: "16:9",
       status: "completed",
-      providerUsed: "Dafeild Free AI + LTX-2.5 5-Min MP4 Engine ($0.02)"
+      providerUsed: "Local animatic preview (not AI video)",
+      isPreview: true
     }
   ];
 
@@ -207,7 +225,7 @@ function ensureInitialDemoClips() {
       clipId: "clip-demo-1",
       prompt: state.generations[0].prompt,
       modelName: state.generations[0].modelName,
-      durationSec: 60,
+      durationSec: DEMO_SEC,
       transition: "cut"
     },
     {
@@ -215,7 +233,7 @@ function ensureInitialDemoClips() {
       clipId: "clip-demo-2",
       prompt: state.generations[1].prompt,
       modelName: state.generations[1].modelName,
-      durationSec: 120,
+      durationSec: DEMO_SEC,
       transition: "whip-stitch"
     },
     {
@@ -223,7 +241,7 @@ function ensureInitialDemoClips() {
       clipId: "clip-demo-3",
       prompt: state.generations[2].prompt,
       modelName: state.generations[2].modelName,
-      durationSec: 300,
+      durationSec: DEMO_SEC,
       transition: "cross-dissolve"
     }
   ];
@@ -232,112 +250,108 @@ function ensureInitialDemoClips() {
   return state;
 }
 
-let isHydrating = false;
-async function hydrateMissingFramesAndMp4InBackground() {
-  if (isHydrating) return;
-  isHydrating = true;
-  try {
-    const state = loadState();
-    let changed = false;
-    for (const clip of state.generations) {
-      const expectedJpg = path.join(RENDERS_DIR, `${clip.id}.jpg`);
-      const expectedJpg2 = path.join(RENDERS_DIR, `${clip.id}-beat2.jpg`);
-      const expectedMp4 = path.join(RENDERS_DIR, `${clip.id}.mp4`);
+let hydration = null;
+/** Renders a local preview for any library clip whose video file is missing (demo clips on first run). */
+function hydrateMissingClips() {
+  hydration ||= renderMissingClips().finally(() => (hydration = null));
+  return hydration;
+}
 
-      // Check if existing MP4 is an older non-H.264 (non-avc1) file; if so, re-encode with FFmpeg H.264!
-      let hasValidH264 = false;
-      if (fs.existsSync(expectedMp4)) {
-        try {
-          const headBuf = fs.readFileSync(expectedMp4);
-          hasValidH264 = headBuf.includes(Buffer.from("avc1"));
-        } catch (_) {}
-      }
-
-      if (fs.existsSync(expectedJpg) && !hasValidH264) {
-        try {
-          const frames = [expectedJpg];
-          if (fs.existsSync(expectedJpg2)) frames.push(expectedJpg2);
-          await encodeRealH264Mp4FromFrames({
-            framePaths: frames,
-            destMp4Path: expectedMp4,
-            durationSec: Math.min(10, Math.max(5, Number(clip.durationSec || 8))),
-            cameraStack: (clip.cameraStack || []).map((c) => c.id || c),
-            lutId: clip.lut?.id || "kodak-2383",
-            aspectRatio: clip.aspectRatio || "2.39:1"
-          });
-          hasValidH264 = true;
-        } catch (_) {}
-      }
-
-      if (fs.existsSync(expectedJpg) && hasValidH264) {
-        if (clip.frameUrl !== `/renders/${clip.id}.jpg` || clip.mp4Url !== `/renders/${clip.id}.mp4`) {
-          clip.frameUrl = `/renders/${clip.id}.jpg`;
-          clip.mp4Url = `/renders/${clip.id}.mp4`;
-          clip.videoUrl = `/renders/${clip.id}.mp4`;
-          changed = true;
-        }
-        continue;
-      }
-
-      try {
-        const compiled = compileDirectorPrompt({
-          prompt: clip.prompt,
-          modelId: clip.modelId,
-          cameraStack: (clip.cameraStack || []).map((c) => c.id),
-          lensId: clip.lens?.id,
-          soulId: clip.soul?.id,
-          aspectRatio: clip.aspectRatio,
-          durationSec: clip.durationSec || 30
-        });
-        const res = await generateFreeKeylessAiFrameAndMp4(clip.id, compiled, clip);
-        if (res.frameUrl) {
-          clip.frameUrl = res.frameUrl;
-          clip.videoUrl = res.videoUrl;
-          clip.mp4Url = res.mp4Url;
-          clip.providerUsed = res.providerUsed;
-          changed = true;
-          saveState(state);
-        }
-      } catch (_) {}
+async function renderMissingClips() {
+  if (!getFfmpegBinary()) return;
+  for (const { id } of loadState().generations) {
+    const clip = loadState().generations.find((g) => g.id === id);
+    if (!clip || fs.existsSync(path.join(RENDERS_DIR, `${id}.mp4`))) continue;
+    const args = {
+      prompt: clip.prompt,
+      modelId: clip.modelId,
+      cameraStack: (clip.cameraStack || []).map((c) => c.id),
+      cameraIntensity: clip.cameraIntensity,
+      lensId: clip.lens?.id,
+      vfxId: clip.vfx?.id,
+      soulId: clip.soul?.id,
+      lutId: clip.lut?.id,
+      aspectRatio: clip.aspectRatio,
+      durationSec: clip.durationSec || 8
+    };
+    try {
+      const { frameUrl, videoUrl, mp4Url, providerUsed, isPreview } = await renderAnimaticPreview(id, compileDirectorPrompt(args), args);
+      updateState((fresh) => {
+        const target = fresh.generations.find((g) => g.id === id);
+        if (target) Object.assign(target, { frameUrl, videoUrl, mp4Url, providerUsed, isPreview, costUsd: 0 });
+      });
+    } catch (err) {
+      console.error(`Could not render preview for ${id}: ${err.message}`);
     }
-    if (changed) saveState(state);
-  } finally {
-    isHydrating = false;
   }
 }
 
-const server = http.createServer(async (req, res) => {
-  const parsedUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-  const pathname = parsedUrl.pathname;
-
-  if (req.method === "OPTIONS") {
-    res.writeHead(204, {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization"
-    });
-    return res.end();
+/** Blocks other websites (and DNS-rebinding pages) from driving this server through the browser. */
+function rejectForeignRequest(req) {
+  const host = req.headers.host || "";
+  if (IS_LOCAL_ONLY && !LOOPBACK.test(hostnameOf(host))) return "Unknown host";
+  const { origin } = req.headers;
+  if (origin) {
+    try {
+      if (new URL(origin).host !== host) return "Cross-origin requests are not allowed";
+    } catch (_) {
+      return "Cross-origin requests are not allowed";
+    }
   }
+  return null;
+}
 
+/** Resolves a /renders/... URL to its file, or null. */
+function renderFile(url) {
+  const name = path.basename(String(url || "").split("?")[0]);
+  const file = path.join(RENDERS_DIR, name);
+  return name && fs.existsSync(file) ? file : null;
+}
+
+function stripeRequest(method, apiPath, form = "") {
+  return new Promise((resolve, reject) => {
+    const r = https.request(
+      `https://api.stripe.com/v1/${apiPath}`,
+      {
+        method,
+        timeout: 20000,
+        headers: {
+          Authorization: `Bearer ${process.env.STRIPE_SECRET_KEY}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Content-Length": Buffer.byteLength(form)
+        }
+      },
+      (sr) => {
+        let d = "";
+        sr.on("data", (c) => (d += c));
+        sr.on("end", () => {
+          try {
+            resolve({ status: sr.statusCode, json: JSON.parse(d || "{}") });
+          } catch (_) {
+            reject(new Error(`Stripe returned HTTP ${sr.statusCode}`));
+          }
+        });
+      }
+    );
+    r.on("timeout", () => r.destroy(new Error("Stripe timed out")));
+    r.on("error", reject);
+    r.end(form);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
   try {
+    const refusal = rejectForeignRequest(req);
+    if (refusal) return sendJson(res, 403, { error: refusal });
+    const parsedUrl = new URL(req.url, "http://localhost");
+    const pathname = parsedUrl.pathname;
+
     // 1. Studio Full Catalog & State
     if (pathname === "/api/catalog" && req.method === "GET") {
       const state = ensureInitialDemoClips();
-      state.generations.forEach((g) => {
-        if (!g.frameUrl && fs.existsSync(path.join(RENDERS_DIR, `${g.id}.jpg`))) {
-          g.frameUrl = `/renders/${g.id}.jpg`;
-        }
-        if (fs.existsSync(path.join(RENDERS_DIR, `${g.id}.mp4`))) {
-          g.mp4Url = `/renders/${g.id}.mp4`;
-          if (!g.videoUrl) g.videoUrl = `/renders/${g.id}.mp4`;
-        }
-        if (fs.existsSync(path.join(RENDERS_DIR, `${g.id}.webm`))) {
-          g.webmUrl = `/renders/${g.id}.webm`;
-        }
-      });
       const alignmentReport = autoAlignScenesToScript(state);
       saveState(state);
-      hydrateMissingFramesAndMp4InBackground();
+      hydrateMissingClips().catch((err) => console.error("Preview rendering stopped:", err.message));
       return sendJson(res, 200, {
         models: [...VIDEO_MODELS, ...(state.customModels || [])],
         cameraPresets: CAMERA_PRESETS,
@@ -366,59 +380,13 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: "Please provide a scene prompt." });
       }
 
-      const state = loadState();
-      const durationSec = Math.min(300, Math.max(5, Number(body.durationSec || 30)));
-      const alignedBody = alignIncomingSceneToScript({ ...body, durationSec }, state);
-
-      const compiled = compileDirectorPrompt(alignedBody);
-      const clipId = "clip-" + Date.now().toString(36);
-
-      const genResult = await executeRealGeneration(
-        clipId,
-        compiled,
-        alignedBody,
-        buildComfyWorkflowJson
-      );
-
-      const newClip = {
-        id: clipId,
-        createdAt: new Date().toISOString(),
-        prompt: body.prompt.trim(),
-        generationMode: body.generationMode || "text-to-video",
-        compiledPrompt: compiled.compiledPrompt,
-        modelId: compiled.model.id,
-        modelName: compiled.model.name,
-        tier: compiled.model.tier,
-        costUsd: compiled.model.costPerClipUsd,
-        cameraStack: compiled.selectedCameras.map((c) => ({ id: c.id, name: c.name, vec: c.vec })),
-        cameraIntensity: Number(body.cameraIntensity ?? 0.85),
-        lens: compiled.lens,
-        motion: compiled.motion || null,
-        vfx: compiled.vfx || VFX_PRESETS[0],
-        soul: compiled.soul || null,
-        dialogueText: (body.dialogueText || "").trim(),
-        frameUrl: genResult.frameUrl || null,
-        videoUrl: genResult.videoUrl || `/renders/${clipId}.mp4`,
-        mp4Url: genResult.mp4Url || `/renders/${clipId}.mp4`,
-        durationSec,
-        aspectRatio: body.aspectRatio || "2.39:1",
-        motionTrajectory: body.motionTrajectory || [],
-        scriptBeatIndex: alignedBody.scriptBeatIndex,
-        scriptBeatNumber: alignedBody.scriptBeatNumber,
-        scriptBeatLabel: alignedBody.scriptBeatLabel,
-        scriptBeatText: alignedBody.scriptBeatText,
-        scriptAlignmentNote: alignedBody.scriptAlignmentNote,
-        status: "completed",
-        providerUsed: genResult.providerUsed,
-        logs: genResult.logs || []
-      };
-
-      state.generations.unshift(newClip);
-      // Always auto-align all scenes & insert the new scene into the Master Sequence in exact script order!
-      const alignmentReport = autoAlignScenesToScript(state, alignedBody.originalStory, {
-        includeClipId: clipId
+      const args = alignIncomingSceneToScript({ ...body, durationSec: clampDuration(body.durationSec, 10) }, loadState());
+      const newClip = { ...(await renderClip(args)), motionTrajectory: body.motionTrajectory || [] };
+      const { state, result: alignmentReport } = updateState((fresh) => {
+        fresh.generations.unshift(newClip);
+        // Adds the scene to the movie sequence in script order
+        return autoAlignScenesToScript(fresh, args.originalStory, { includeClipId: newClip.id });
       });
-      saveState(state);
 
       return sendJson(res, 200, {
         clip: newClip,
@@ -434,6 +402,9 @@ const server = http.createServer(async (req, res) => {
       const { clipId, videoBase64, mimeType = "video/mp4" } = body;
       if (!clipId || !videoBase64) {
         return sendJson(res, 400, { error: "Missing clipId or videoBase64" });
+      }
+      if (!loadState().generations.some((g) => g.id === clipId)) {
+        return sendJson(res, 404, { error: "Clip not found" });
       }
       const isMp4 = mimeType.includes("mp4");
       const cleanB64 = videoBase64.replace(/^data:video\/[a-zA-Z0-9+-]+(;codecs=[^;]+)?;base64,/, "");
@@ -486,18 +457,12 @@ const server = http.createServer(async (req, res) => {
       // Also remove from timeline sequence if present
       state.timeline = state.timeline.filter((t) => t.clipId !== clipId);
 
-      // Clean up files on disk asynchronously
-      const filesToDelete = [
-        path.join(RENDERS_DIR, `${clipId}.mp4`),
-        path.join(RENDERS_DIR, `${clipId}.jpg`),
-        path.join(RENDERS_DIR, `${clipId}-beat2.jpg`),
-        path.join(RENDERS_DIR, `${clipId}-beat3.jpg`),
-        path.join(RENDERS_DIR, `${clipId}.webm`),
-        path.join(RENDERS_DIR, `${clipId}-raw.mp4`)
-      ];
-      filesToDelete.forEach((f) => {
-        try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch (_) {}
-      });
+      // Remove the scene's files, including keyframes, crops and earlier takes
+      for (const file of fs.readdirSync(RENDERS_DIR)) {
+        if (file.startsWith(`${clipId}.`) || file.startsWith(`${clipId}-`)) {
+          try { fs.unlinkSync(path.join(RENDERS_DIR, file)); } catch (_) {}
+        }
+      }
 
       saveState(state);
       return sendJson(res, 200, {
@@ -607,6 +572,12 @@ const server = http.createServer(async (req, res) => {
       const state = loadState();
       if (body.action === "clear") {
         state.timeline = [];
+        state.timelineManual = false;
+        saveState(state);
+        return sendJson(res, 200, { timeline: state.timeline });
+      }
+      if (body.action === "arrange") {
+        saveTimelineArrangement(state, body.items);
         saveState(state);
         return sendJson(res, 200, { timeline: state.timeline });
       }
@@ -629,6 +600,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === "/api/movie/align-script" && req.method === "POST") {
       const body = await readJsonBody(req);
       const state = loadState();
+      state.timelineManual = false; // asking to align overrides a manual order
       const alignmentReport = autoAlignScenesToScript(state, body.originalStory);
       saveState(state);
       return sendJson(res, 200, {
@@ -648,6 +620,7 @@ const server = http.createServer(async (req, res) => {
     // 4c. Stitch Multiple Clips into a Single Full Movie (.MP4)
     if (pathname === "/api/movie/stitch" && req.method === "POST") {
       const body = await readJsonBody(req);
+      await hydrateMissingClips(); // the demo scenes may still be rendering
       const stitchResult = await performStitchFullMovie(body);
       return sendJson(res, 200, stitchResult);
     }
@@ -680,7 +653,7 @@ const server = http.createServer(async (req, res) => {
           error: "Payments not configured. Set STRIPE_SECRET_KEY, STRIPE_PRICE_PRO and STRIPE_PRICE_STUDIO."
         });
       }
-      const origin = `http://${req.headers.host}`;
+      const origin = (process.env.PUBLIC_URL || `http://${req.headers.host}`).replace(/\/+$/, "");
       const form = new URLSearchParams({
         mode: "subscription",
         "line_items[0][price]": priceId,
@@ -690,32 +663,22 @@ const server = http.createServer(async (req, res) => {
         "metadata[planId]": planId
       }).toString();
 
-      const stripeRes = await new Promise((resolve, reject) => {
-        const r = https.request(
-          "https://api.stripe.com/v1/checkout/sessions",
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${secret}`,
-              "Content-Type": "application/x-www-form-urlencoded",
-              "Content-Length": Buffer.byteLength(form)
-            }
-          },
-          (sr) => {
-            let d = "";
-            sr.on("data", (c) => (d += c));
-            sr.on("end", () => resolve({ status: sr.statusCode, json: JSON.parse(d || "{}") }));
-          }
-        );
-        r.on("error", reject);
-        r.write(form);
-        r.end();
-      });
+      const stripeRes = await stripeRequest("POST", "checkout/sessions", form);
       if (stripeRes.status >= 300 || !stripeRes.json.url) {
         return sendJson(res, 502, { ok: false, error: stripeRes.json.error?.message || "Stripe error" });
       }
-      // Credits are NOT granted here — only after Stripe confirms payment (webhook, to be added with user accounts).
+      // The plan is not active yet; the page confirms it below once Stripe redirects back.
       return sendJson(res, 200, { ok: true, checkoutUrl: stripeRes.json.url });
+    }
+
+    // 4f-2. Ask Stripe whether a checkout session was really paid
+    if (pathname === "/api/billing/session" && req.method === "GET") {
+      const id = parsedUrl.searchParams.get("id") || "";
+      if (!/^cs_\w+$/.test(id)) return sendJson(res, 400, { ok: false, error: "Invalid checkout session" });
+      if (!process.env.STRIPE_SECRET_KEY) return sendJson(res, 501, { ok: false, error: "Payments not configured." });
+      const session = await stripeRequest("GET", `checkout/sessions/${id}`);
+      const paid = session.status === 200 && session.json.status === "complete" && session.json.payment_status !== "unpaid";
+      return sendJson(res, 200, { ok: paid, plan: paid ? session.json.metadata?.planId || "pro" : "free" });
     }
 
     // 4g. Real 9:16 vertical crop of a clip
@@ -723,9 +686,8 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const state = loadState();
       const clip = state.generations.find((g) => g.id === body.clipId);
-      const src = clip && (clip.mp4Url || clip.videoUrl);
-      if (!src) return sendJson(res, 404, { error: "Clip has no MP4" });
-      const srcPath = path.join(PUBLIC_DIR, src.split("?")[0]);
+      const srcPath = clip && renderFile(clip.mp4Url);
+      if (!srcPath) return sendJson(res, 404, { error: "Clip has no MP4" });
       const outName = `${clip.id}-9x16.mp4`;
       await cropToVerticalMp4({ srcMp4Path: srcPath, destMp4Path: path.join(RENDERS_DIR, outName) });
       return sendJson(res, 200, { ok: true, mp4Url: `/renders/${outName}` });
@@ -733,12 +695,14 @@ const server = http.createServer(async (req, res) => {
 
     // 4h. Real 15s trailer from timeline clips (falls back to latest generations)
     if (pathname === "/api/export/trailer" && req.method === "POST") {
+      await hydrateMissingClips();
       const state = loadState();
       const ids = state.timeline.length ? state.timeline.map((t) => t.clipId) : state.generations.slice(0, 5).map((g) => g.id);
       const paths = ids
         .map((id) => state.generations.find((g) => g.id === id))
-        .filter((g) => g && (g.mp4Url || g.videoUrl))
-        .map((g) => path.join(PUBLIC_DIR, (g.mp4Url || g.videoUrl).split("?")[0]));
+        .map((g) => g && renderFile(g.mp4Url))
+        .filter(Boolean);
+      if (!paths.length) return sendJson(res, 400, { error: "Create a scene first; there is nothing to cut a trailer from." });
       const outName = `trailer-${Date.now()}.mp4`;
       const r = await buildTrailerMp4({ clipMp4Paths: paths, destMp4Path: path.join(RENDERS_DIR, outName), totalSec: 15 });
       return sendJson(res, 200, { ok: true, mp4Url: `/renders/${outName}`, clipsUsed: r.clipsUsed });
@@ -748,14 +712,22 @@ const server = http.createServer(async (req, res) => {
     if (pathname === "/api/mcp/rpc" && req.method === "POST") {
       const rpcReq = await readJsonBody(req);
       const rpcRes = await handleMcpJsonRpc(rpcReq);
-      return sendJson(res, 200, rpcRes || { jsonrpc: "2.0", status: "ok" });
+      if (!rpcRes) {
+        res.writeHead(202);
+        return res.end();
+      }
+      return sendJson(res, 200, rpcRes);
     }
 
     // 6. Real External MCP Server Probe & Connection
     if (pathname === "/api/mcp/servers" && req.method === "POST") {
       const body = await readJsonBody(req);
-      const state = loadState();
-      if (!state.connectedMcpServers) state.connectedMcpServers = [];
+      body.endpoint = String(body.endpoint || "").trim();
+      if (!body.endpoint) return sendJson(res, 400, { error: "Please provide the server's URL or command." });
+      const isHttp = /^https?:\/\//i.test(body.endpoint);
+      if (!isHttp && !IS_LOCAL_ONLY) {
+        return sendJson(res, 403, { error: "Command-based MCP servers can only be added when the studio runs on this computer only." });
+      }
 
       let probeResult = { verified: false, toolsCount: 0, tools: [], error: null };
       try {
@@ -771,7 +743,7 @@ const server = http.createServer(async (req, res) => {
       const srv = {
         id: "mcp-" + Date.now().toString(36),
         name: body.name || "External MCP Server",
-        transport: body.endpoint.startsWith("http") ? "http-rpc" : "stdio",
+        transport: isHttp ? "http-rpc" : "stdio",
         endpoint: body.endpoint,
         status: probeResult.verified ? "connected" : "unreachable",
         verified: probeResult.verified,
@@ -779,8 +751,9 @@ const server = http.createServer(async (req, res) => {
         tools: probeResult.tools,
         error: probeResult.error
       };
-      state.connectedMcpServers.push(srv);
-      saveState(state);
+      const { state } = updateState((fresh) => {
+        fresh.connectedMcpServers = [...(fresh.connectedMcpServers || []), srv];
+      });
       return sendJson(res, 200, {
         server: srv,
         connectedMcpServers: state.connectedMcpServers
@@ -788,8 +761,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     // 7. Static File Serving (with HTTP 206 Range Support for native HTML5 <video> MP4 playback)
-    let filePath = pathname === "/" ? path.join(PUBLIC_DIR, "index.html") : path.join(PUBLIC_DIR, pathname);
-    if (!filePath.startsWith(PUBLIC_DIR)) {
+    const decoded = decodeURIComponent(pathname);
+    const inRenders = decoded.startsWith("/renders/");
+    const root = inRenders ? RENDERS_DIR : PUBLIC_DIR;
+    const filePath = path.join(root, inRenders ? decoded.slice("/renders/".length) : decoded === "/" ? "index.html" : decoded);
+    if (!filePath.startsWith(root + path.sep)) {
       res.writeHead(403);
       return res.end("Forbidden");
     }
@@ -805,8 +781,8 @@ const server = http.createServer(async (req, res) => {
 
       if (range && (ext === ".mp4" || ext === ".webm")) {
         const parts = range.replace(/bytes=/, "").split("-");
-        const start = Math.max(0, parseInt(parts[0], 10) || 0);
-        const end = parts[1] ? Math.min(stat.size - 1, parseInt(parts[1], 10)) : stat.size - 1;
+        const start = parts[0] ? parseInt(parts[0], 10) || 0 : Math.max(0, stat.size - (parseInt(parts[1], 10) || 0));
+        const end = parts[0] && parts[1] ? Math.min(stat.size - 1, parseInt(parts[1], 10)) : stat.size - 1;
         if (start > end || start >= stat.size) {
           res.writeHead(416, { "Content-Range": `bytes */${stat.size}` });
           return res.end();
@@ -838,13 +814,21 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404, { "Content-Type": "text/plain" });
     res.end("Not found");
   } catch (err) {
-    sendJson(res, 500, { error: err.message || "Internal server error" });
+    const status = err.statusCode || (err instanceof URIError ? 400 : 500);
+    if (status === 500) console.error(`${req.method} ${req.url}:`, err.message);
+    sendJson(res, status, { error: err.message || "Internal server error" });
   }
 });
 
-server.listen(PORT, () => {
+server.on("error", (err) => {
+  console.error(err.code === "EADDRINUSE" ? `Port ${PORT} is already in use. Set PORT to another number.` : err.message);
+  process.exit(1);
+});
+
+server.listen(PORT, HOST, () => {
   ensureInitialDemoClips();
-  hydrateMissingFramesAndMp4InBackground();
+  if (!getFfmpegBinary()) console.error("⚠ FFmpeg not found. Run `npm install`, or set FFMPEG_PATH.");
+  hydrateMissingClips().catch((err) => console.error("Preview rendering stopped:", err.message));
   console.log(`\n==================================================================`);
   console.log(`🎬 Dafeild AI Video Studio + Real MP4 Engine running at:`);
   console.log(`   👉 Web Studio:   http://localhost:${PORT}`);

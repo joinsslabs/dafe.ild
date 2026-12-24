@@ -37,7 +37,7 @@ const state = {
   isMuted: false,
   dialogueText: "The signal originates beneath Sector Nine.",
   aspectRatio: "2.39:1",
-  durationSec: 300,
+  durationSec: 10,
 
   // Viewport & Real Asset Cache
   showGrid: true,
@@ -54,7 +54,7 @@ const state = {
   voiceVolume: 1.0,
   foleyVolume: 0.85,
   scoreVolume: 0.70,
-  renderQuality: "master",
+  renderQuality: "draft",
   endFrameDataUrl: null,
 
   // Cache of loaded Image / Video DOM elements by clip.id
@@ -65,6 +65,63 @@ const state = {
   activeClip: null,
   apiKeys: JSON.parse(localStorage.getItem("dafeild_api_keys") || "{}")
 };
+
+/** Escapes text before it goes into innerHTML. */
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+function showToast(message, kind = "info") {
+  let box = document.getElementById("toastStack");
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "toastStack";
+    box.setAttribute("role", "status");
+    document.body.appendChild(box);
+  }
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = message;
+  el.title = "Click to dismiss";
+  el.onclick = () => el.remove();
+  box.appendChild(el);
+  setTimeout(() => el.remove(), kind === "info" ? 6000 : 14000);
+}
+
+/** JSON request to the studio server; throws with the server's message on failure. */
+async function api(url, body, method = "POST") {
+  let res;
+  try {
+    res = await fetch(url, {
+      method,
+      headers: body === undefined ? {} : { "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+  } catch (_) {
+    throw new Error("Cannot reach the studio server. Is it still running?");
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) throw new Error(data.error || `Request failed (HTTP ${res.status})`);
+  return data;
+}
+
+const formatDuration = (sec) => {
+  const t = Math.round((Number(sec) || 0) * 10) / 10;
+  if (t < 60) return `${t}s`;
+  const rest = Math.round(t % 60);
+  return `${Math.floor(t / 60)}m${rest ? ` ${rest}s` : ""}`;
+};
+
+/** Persists timeline order, trims and transitions so stitching and reloads use them. */
+async function saveTimelineArrangement() {
+  try {
+    const items = state.timeline.map(({ timelineId, trimIn, trimOut, transition }) => ({ timelineId, trimIn, trimOut, transition }));
+    state.timeline = (await api("/api/timeline", { action: "arrange", items })).timeline;
+  } catch (err) {
+    showToast(`Could not save the timeline: ${err.message}`, "error");
+  }
+  renderTimeline();
+}
 
 function updateMasterSoundUI() {
   const btn = document.getElementById("masterSoundToggleBtn");
@@ -142,6 +199,8 @@ function syncNativeVideoPlayer(mp4UrlOverride = null, forceReload = false) {
       });
     };
     videoEl.onloadeddata = tryPlay;
+    // Not rendered yet: forget the URL so the next refresh tries again
+    videoEl.onerror = () => videoEl.removeAttribute("data-src");
     tryPlay();
   } else if (videoEl.paused && state.isPlaying) {
     videoEl.play().catch(() => {});
@@ -226,11 +285,15 @@ async function initStudio() {
     initCinemaViewport();
     syncNativeVideoPlayer();
 
-    // Poll once after 4s in case background AI frame hydration finished for initial demo clips
-    setTimeout(refreshCatalogAssetsSilently, 4500);
-    setTimeout(refreshCatalogAssetsSilently, 10000);
+    // On first launch the demo scenes are still rendering; refresh until they are all there
+    let polls = 0;
+    const poll = setInterval(async () => {
+      if (state.generations.every((g) => g.mp4Url) || ++polls > 40) return clearInterval(poll);
+      await refreshCatalogAssetsSilently();
+    }, 3000);
   } catch (err) {
     console.error("Failed to initialize Dafeild Studio:", err);
+    showToast(`The studio failed to load: ${err.message}`, "error");
   }
 }
 
@@ -245,7 +308,8 @@ async function refreshCatalogAssetsSilently() {
         const updated = state.generations.find((g) => g.id === state.activeClip.id);
         if (updated) state.activeClip = updated;
       }
-      syncNativeVideoPlayer();
+      const playing = document.getElementById("cinemaVideoPlayer")?.getAttribute("data-src") || "";
+      if (!/\/(movie|trailer)-/.test(playing)) syncNativeVideoPlayer();
       renderGallery();
     }
   } catch (_) {}
@@ -437,6 +501,10 @@ function bindDirectorControls() {
     state.aspectRatio = e.target.value;
     document.getElementById("hudAspectBadge").textContent = `${state.aspectRatio} SCOPE`;
     updateStreamTicker();
+  };
+
+  document.getElementById("renderQualitySelect").onchange = (e) => {
+    state.renderQuality = e.target.value;
   };
 
   document.getElementById("durationSelect").onchange = (e) => {
@@ -777,7 +845,7 @@ function refreshSoulDropdown() {
   if (tikTokBtn) {
     tikTokBtn.onclick = async () => {
       const clip = state.activeClip;
-      if (!clip) return alert("Select a clip first.");
+      if (!clip) return showToast("Select a clip first.", "warn");
       const span = tikTokBtn.querySelector("span");
       const label = span.textContent;
       span.textContent = "Cropping...";
@@ -795,7 +863,7 @@ function refreshSoulDropdown() {
         a.download = `${clip.id}-9x16.mp4`;
         a.click();
       } catch (err) {
-        alert(`9:16 crop failed: ${err.message}`);
+        showToast(`9:16 crop failed: ${err.message}`, "error");
       } finally {
         span.textContent = label;
         tikTokBtn.disabled = false;
@@ -821,7 +889,7 @@ function refreshSoulDropdown() {
         a.download = "dafeild-trailer-15s.mp4";
         a.click();
       } catch (err) {
-        alert(`Trailer failed: ${err.message}`);
+        showToast(`Trailer failed: ${err.message}`, "error");
       } finally {
         span.textContent = label;
         trailerBtn.disabled = false;
@@ -872,23 +940,18 @@ function refreshSoulDropdown() {
       const startSec = Number(document.getElementById("retakeStartSec").value || 0);
       const endSec = Number(document.getElementById("retakeEndSec").value || 10);
       const retakeInstruction = document.getElementById("retakeInstructionInput").value.trim();
-      if (!retakeInstruction) return;
+      if (!retakeInstruction) return showToast("Describe what the retake should change.", "warn");
 
       applyRetakeBtn.disabled = true;
       applyRetakeBtn.textContent = "Patching Segment...";
       try {
-        const res = await fetch("/api/movie/surgical-retake", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            clipId,
-            startSec,
-            endSec,
-            retakeInstruction,
-            apiKeys: state.apiKeys
-          })
+        const data = await api("/api/movie/surgical-retake", {
+          clipId,
+          startSec,
+          endSec,
+          retakeInstruction,
+          apiKeys: state.apiKeys
         });
-        const data = await res.json();
         if (data.generations) {
           state.generations = data.generations;
           state.generations.forEach(ensureClipMediaLoaded);
@@ -896,15 +959,17 @@ function refreshSoulDropdown() {
         if (data.patchedClip) {
           state.activeClip = data.patchedClip;
           delete state.loadedImages[data.patchedClip.id];
+          delete state.loadedVideos[data.patchedClip.id];
           ensureClipMediaLoaded(data.patchedClip);
           syncNativeVideoPlayer(null, true);
+          showToast(data.patchedClip.notice ? `Segment replaced. ${data.patchedClip.notice}` : "Segment replaced.", data.patchedClip.notice ? "warn" : "info");
         }
         renderGallery();
       } catch (err) {
-        console.error("Surgical retake error:", err);
+        showToast(`Retake failed: ${err.message}`, "error");
       } finally {
         applyRetakeBtn.disabled = false;
-        applyRetakeBtn.textContent = "Patch Segment ($0)";
+        applyRetakeBtn.textContent = "Patch Segment";
       }
     };
   }
@@ -966,7 +1031,7 @@ async function removeSceneById(clipId) {
     renderGallery();
     renderTimeline();
   } catch (err) {
-    console.error("Failed to remove scene:", err);
+    showToast(`Could not remove the scene: ${err.message}`, "error");
   }
 }
 
@@ -1133,48 +1198,6 @@ function updateStreamTicker() {
     `[${state.generationMode.toUpperCase()}] ${model ? model.name.split("—")[0].trim() : "Model"} • RIG: ${cams || "Tripod"} (${Math.round(state.cameraIntensity * 100)}%) • OPTICS: ${lens ? lens.name.split("(")[0].trim() : ""} • ${soul ? "SOUL LOCK: " + soul.name.split("(")[0] : "SOUL: Unbound"}`;
 }
 
-// ==================== AUTOMATIC WEBM VIDEO RECORDING & SERVER PERSISTENCE ====================
-async function autoRecordAndPersistWebm(clipId, durationSec = 4) {
-  const canvas = document.getElementById("cinemaCanvas");
-  if (!canvas || !canvas.captureStream || typeof MediaRecorder === "undefined") return;
-
-  try {
-    const stream = canvas.captureStream(30);
-    const recorder = new MediaRecorder(stream, { mimeType: "video/webm" });
-    const chunks = [];
-    recorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-    };
-    recorder.onstop = async () => {
-      const blob = new Blob(chunks, { type: "video/webm" });
-      const reader = new FileReader();
-      reader.onloadend = async () => {
-        try {
-          const saveRes = await fetch("/api/save-video", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              clipId,
-              videoBase64: reader.result
-            })
-          });
-          const savedData = await saveRes.json();
-          if (savedData.videoUrl) {
-            const target = state.generations.find((g) => g.id === clipId);
-            if (target) target.videoUrl = savedData.videoUrl;
-            renderGallery();
-          }
-        } catch (_) {}
-      };
-      reader.readAsDataURL(blob);
-    };
-    recorder.start();
-    setTimeout(() => {
-      if (recorder.state === "recording") recorder.stop();
-    }, Math.min(4500, durationSec * 900));
-  } catch (_) {}
-}
-
 // ==================== RENDER SCENE ACTION (REAL AI EXECUTION) ====================
 let isCreatingScene = false;
 window.triggerSceneCreation = function (ev) {
@@ -1218,7 +1241,7 @@ async function executeRenderScene() {
   if (statusStrip) {
     statusStrip.classList.remove("hidden");
     if (statusText) {
-      statusText.textContent = `Initiated New Scene Creation: "${prompt.slice(0, 72)}${prompt.length > 72 ? "..." : ""}" — Synthesizing AI motion & encoding 24fps H.264 .MP4...`;
+      statusText.textContent = `Initiated New Scene Creation: "${prompt.slice(0, 72)}${prompt.length > 72 ? "..." : ""}" `;
     }
   }
 
@@ -1247,7 +1270,7 @@ async function executeRenderScene() {
           <span class="shot-model-name">Rendering New Scene</span>
           <span class="shot-price-pill free">LIVE</span>
         </div>
-        <div class="shot-prompt-text">${prompt}</div>
+        <div class="shot-prompt-text">${esc(prompt)}</div>
       </div>
     `;
     galleryList.prepend(pendingCard);
@@ -1262,42 +1285,39 @@ async function executeRenderScene() {
     if (overlayStage) {
       if (elapsed < 2.2) {
         overlayStage.textContent = "Stage 1/3: Compiling Director Prompt, Camera Rig & Character Lock...";
-      } else if (elapsed < 5.5) {
-        overlayStage.textContent = "Stage 2/3: Synthesizing Multi-Beat AI Text-to-Video Frames...";
+      } else if (elapsed < 60) {
+        overlayStage.textContent = "Stage 2/3: Asking the AI video provider for this shot...";
       } else {
-        overlayStage.textContent = "Stage 3/3: Encoding 24fps H.264 (avc1) + Stereo AAC .MP4 Video...";
+        overlayStage.textContent = "Still rendering. Cloud models can take a few minutes...";
       }
     }
   }, 120);
 
   try {
     const originalStory = document.getElementById("originalStoryInput")?.value.trim() || "";
-    const res = await fetch("/api/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        prompt,
-        originalStory,
-        generationMode: state.generationMode,
-        modelId: state.selectedModelId,
-        cameraStack: state.cameraStack,
-        cameraIntensity: state.cameraIntensity,
-        lensId: state.selectedLensId,
-        motionId: state.selectedMotionId,
-        vfxId: state.selectedVfxId,
-        soulId: state.selectedSoulId || null,
-        secondarySoulId: state.selectedSecondarySoulId || null,
-        physicsId: state.selectedPhysicsId || "rigid-realism",
-        lutId: state.selectedLutId || "kodak-2383",
-        dialogueText: document.getElementById("dialogueTextInput")?.value.trim() || "",
-        keyframeDataUrl: state.referenceImageDataUrl || state.keyframeDataUrl || null,
-        aspectRatio: state.aspectRatio,
-        durationSec: state.durationSec,
-        motionTrajectory: state.motionTrajectory,
-        apiKeys: state.apiKeys
-      })
+    const data = await api("/api/generate", {
+      prompt,
+      originalStory,
+      generationMode: state.generationMode,
+      modelId: state.selectedModelId,
+      cameraStack: state.cameraStack,
+      cameraIntensity: state.cameraIntensity,
+      lensId: state.selectedLensId,
+      motionId: state.selectedMotionId,
+      vfxId: state.selectedVfxId,
+      soulId: state.selectedSoulId || null,
+      secondarySoulId: state.selectedSecondarySoulId || null,
+      physicsId: state.selectedPhysicsId || "rigid-realism",
+      lutId: state.selectedLutId || "kodak-2383",
+      dialogueText: document.getElementById("dialogueTextInput")?.value.trim() || "",
+      keyframeDataUrl: state.referenceImageDataUrl || state.keyframeDataUrl || null,
+      endFrameDataUrl: state.endFrameDataUrl || null,
+      renderQuality: state.renderQuality,
+      aspectRatio: state.aspectRatio,
+      durationSec: state.durationSec,
+      motionTrajectory: state.motionTrajectory,
+      apiKeys: state.apiKeys
     });
-    const data = await res.json();
     if (data.clip) {
       if (overlayBar) overlayBar.style.width = "100%";
       if (overlayStage) {
@@ -1320,6 +1340,7 @@ async function executeRenderScene() {
 
       renderGallery();
       renderTimeline();
+      if (data.clip.notice) showToast(data.clip.notice, "warn");
       const monitorFrame = document.querySelector(".monitor-frame");
       if (monitorFrame) {
         monitorFrame.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -1327,6 +1348,8 @@ async function executeRenderScene() {
     }
   } catch (err) {
     console.error("Render failed:", err);
+    showToast(`Render failed: ${err.message}`, "error");
+    renderGallery(); // drops the "creating" placeholder card
   } finally {
     clearInterval(progressInterval);
     isCreatingScene = false;
@@ -1361,12 +1384,12 @@ function renderAlignmentReport(report) {
   const scenesHtml = scenes
     .map(
       (s) =>
-        `<li><strong>Scene #${s.shotNumber} (${s.scriptBeatLabel || "Beat #" + s.shotNumber}):</strong> Aligned to <em>"${(s.scriptBeatText || "").slice(0, 78)}${(s.scriptBeatText || "").length > 78 ? "..." : ""}"</em> • ${s.setting} (${s.lighting}) • Actor: ${s.character} • Transition: <code>${s.transition || "cut"}</code></li>`
+        `<li><strong>Scene #${s.shotNumber} (${s.scriptBeatLabel || "Beat #" + s.shotNumber}):</strong> Aligned to <em>"${esc((s.scriptBeatText || "").slice(0, 78))}${(s.scriptBeatText || "").length > 78 ? "..." : ""}"</em> • ${s.setting} (${s.lighting}) • Actor: ${esc(s.character)} • Transition: <code>${s.transition || "cut"}</code></li>`
     )
     .join("");
   const patchesHtml = patches
     .slice(0, 4)
-    .map((p) => `<li style="color:var(--accent-emerald);">✓ ${p}</li>`)
+    .map((p) => `<li style="color:var(--accent-emerald);">✓ ${esc(p)}</li>`)
     .join("");
 
   reportBox.innerHTML = `
@@ -1391,14 +1414,14 @@ function renderGallery() {
       const cams = (clip.cameraStack || []).map((c) => c.name).join(" + ") || "Static";
 
       const mp4Href = clip.mp4Url || (clip.videoUrl && clip.videoUrl.endsWith(".mp4") ? clip.videoUrl : `/renders/${clip.id}.mp4`);
-      const durLabel = clip.durationSec >= 60 ? `${Math.round(clip.durationSec / 60)}m` : `${clip.durationSec}s`;
-      const beatBadge = clip.scriptBeatLabel || `Beat #${clip.scriptBeatNumber || 1}`;
+      const durLabel = formatDuration(clip.durationSec);
+      const beatBadge = esc(clip.scriptBeatLabel || `Beat #${clip.scriptBeatNumber || 1}`);
 
       const thumbHtml = clip.frameUrl
         ? `<div style="width:100%;height:110px;border-radius:6px;overflow:hidden;margin-bottom:8px;background:#05070c;border:1px solid rgba(255,255,255,0.07);position:relative;">
              <img src="${clip.frameUrl}" alt="AI Frame" style="width:100%;height:100%;object-fit:cover;display:block;" loading="lazy" />
              <span style="position:absolute;top:4px;left:5px;background:rgba(15,19,28,0.86);border:1px solid rgba(245,158,11,0.45);color:#fbbf24;font-family:var(--font-mono);font-size:9px;font-weight:700;padding:1px 6px;border-radius:3px;">✓ ${beatBadge}</span>
-             <span style="position:absolute;bottom:4px;right:5px;background:rgba(0,0,0,0.78);color:#10b981;font-family:var(--font-mono);font-size:9.5px;padding:1px 6px;border-radius:3px;">${durLabel} H.264 MP4</span>
+             <span style="position:absolute;bottom:4px;right:5px;background:rgba(0,0,0,0.78);color:#10b981;font-family:var(--font-mono);font-size:9.5px;padding:1px 6px;border-radius:3px;">${durLabel}${clip.isPreview ? " PREVIEW" : " MP4"}</span>
            </div>`
         : "";
 
@@ -1414,21 +1437,22 @@ function renderGallery() {
           <div>
             ${thumbHtml}
             <div class="shot-top-row">
-              <span class="shot-model-name">${clip.modelName.split("—")[0]}</span>
+              <span class="shot-model-name">${esc(clip.modelName.split("—")[0])}</span>
               <span class="shot-price-pill ${isFree ? "free" : "cheap"}">${costStr}</span>
             </div>
-            <div class="shot-prompt-text" title="Right-click to rename title">${clip.prompt}</div>
+            <div class="shot-prompt-text" title="Right-click to rename title">${esc(clip.prompt)}</div>
             <div class="shot-tags-row">
               <span class="shot-tag" style="color:#fbbf24;border-color:rgba(245,158,11,0.35);">✓ ${beatBadge}</span>
+              ${clip.isPreview ? `<span class="shot-tag preview-tag" title="${esc(clip.notice || "Local storyboard preview, not AI video")}">PREVIEW — NOT AI</span>` : ""}
               <span class="shot-tag">${cams}</span>
-              ${clip.soul ? `<span class="shot-tag" style="color:var(--accent-gold);">${clip.soul.name.split("(")[0]}</span>` : ""}
+              ${clip.soul ? `<span class="shot-tag" style="color:var(--accent-gold);">${esc(clip.soul.name.split("(")[0])}</span>` : ""}
               <span class="shot-tag">${durLabel}</span>
             </div>
           </div>
           <div>
             ${downloadLinksHtml}
             <div class="shot-footer">
-              <span>${clip.providerUsed ? clip.providerUsed.slice(0, 26) : "Dafeild H.264 MP4"}</span>
+              <span title="${esc(clip.providerUsed)}">${esc((clip.providerUsed || "").slice(0, 26))}</span>
               <div style="display:flex;gap:6px;align-items:center;">
                 <button class="btn-delete-shot" data-del-id="${clip.id}" title="Remove this scene from studio">✕ Remove</button>
                 <button class="btn-add-timeline" data-add-id="${clip.id}">+ Add to Movie</button>
@@ -1557,7 +1581,7 @@ function renderGallery() {
 
 function renderTimeline() {
   const track = document.getElementById("timelineTrack");
-  const totalSec = state.timeline.reduce((acc, item) => acc + (item.durationSec || 5), 0);
+  const totalSec = state.timeline.reduce((acc, item) => acc + (item.trimOut || item.durationSec || 5) - (item.trimIn || 0), 0);
   const mins = Math.floor(totalSec / 60);
   const secs = Math.floor(totalSec % 60);
   document.getElementById("timelineSummaryText").textContent =
@@ -1570,18 +1594,18 @@ function renderTimeline() {
       .map((item, idx) => `
         <div class="timeline-clip-card" draggable="true" data-tl-clip="${item.clipId}" data-tl-id="${item.timelineId}" data-idx="${idx}">
           <div class="clip-head-row">
-            <span class="clip-index">Scene #${idx + 1} • ${item.scriptBeatLabel ? item.scriptBeatLabel.split("•")[0].trim() : "Beat #" + (idx + 1)} (${item.durationSec >= 60 ? Math.round(item.durationSec / 60) + 'm' : item.durationSec + 's'})</span>
+            <span class="clip-index">Scene #${idx + 1} • ${item.scriptBeatLabel ? item.scriptBeatLabel.split("•")[0].trim() : "Beat #" + (idx + 1)} (${formatDuration(item.durationSec)})</span>
             <div style="display:flex;align-items:center;gap:6px;">
               <span class="clip-trans" title="Click to cycle cut transition">${item.transition || "crossfade"}</span>
               <button class="btn-remove-tl" data-remove-tl="${item.timelineId}" title="Remove from movie timeline">✕</button>
             </div>
           </div>
-          <div class="clip-title-single">${item.prompt}</div>
+          <div class="clip-title-single">${esc(item.prompt)}</div>
           <div class="clip-trim-controls">
             <span>Trim In:</span>
-            <input type="number" class="trim-input-num trim-in" min="0" max="${(item.durationSec || 5) - 1}" value="${item.trimIn || 0}" data-tl-id="${item.timelineId}" />s
+            <input type="number" class="trim-input-num trim-in" step="0.5" min="0" max="${(item.durationSec || 5) - 1}" value="${item.trimIn || 0}" data-tl-id="${item.timelineId}" />s
             <span style="margin-left:4px;">Out:</span>
-            <input type="number" class="trim-input-num trim-out" min="1" max="${item.durationSec || 5}" value="${item.trimOut || (item.durationSec || 5)}" data-tl-id="${item.timelineId}" />s
+            <input type="number" class="trim-input-num trim-out" step="0.5" min="0.5" max="${item.durationSec || 5}" value="${item.trimOut || (item.durationSec || 5)}" data-tl-id="${item.timelineId}" />s
           </div>
         </div>
       `)
@@ -1614,7 +1638,7 @@ function renderTimeline() {
       if (draggedIdx !== null && draggedIdx !== targetIdx) {
         const moved = state.timeline.splice(draggedIdx, 1)[0];
         state.timeline.splice(targetIdx, 0, moved);
-        renderTimeline();
+        saveTimelineArrangement();
       }
     });
   });
@@ -1627,10 +1651,9 @@ function renderTimeline() {
       const tlId = card.getAttribute("data-tl-id");
       const item = state.timeline.find((t) => t.timelineId === tlId);
       if (item) {
-        const transList = ["crossfade", "cut", "wipeleft", "wiperight", "circleopen"];
-        const nextIdx = (transList.indexOf(item.transition || "crossfade") + 1) % transList.length;
-        item.transition = transList[nextIdx];
-        renderTimeline();
+        const transList = ["cut", "cross-dissolve", "whip-stitch", "flash-frame", "wipeleft", "wiperight", "circleopen"];
+        item.transition = transList[(transList.indexOf(item.transition) + 1) % transList.length];
+        saveTimelineArrangement();
       }
     });
   });
@@ -1643,7 +1666,8 @@ function renderTimeline() {
       const item = state.timeline.find((t) => t.timelineId === tlId);
       if (item) {
         if (inp.classList.contains("trim-in")) item.trimIn = Math.max(0, Number(inp.value));
-        if (inp.classList.contains("trim-out")) item.trimOut = Math.max(1, Number(inp.value));
+        if (inp.classList.contains("trim-out")) item.trimOut = Math.max(0.5, Number(inp.value));
+        saveTimelineArrangement();
       }
     });
   });
@@ -1716,29 +1740,26 @@ function renderTimeline() {
     scriptMovieBtn.onclick = async () => {
       const storyInput = document.getElementById("originalStoryInput");
       const scriptText = storyInput ? storyInput.value.trim() : "";
-      if (!scriptText) return;
+      if (!scriptText) return showToast("Write a story script first.", "warn");
 
       scriptMovieBtn.disabled = true;
       scriptMovieBtn.textContent = "Directing Multi-Scene Movie (.MP4)...";
       const banner = document.getElementById("stitchedMovieBanner");
 
       try {
-        const res = await fetch("/api/movie/from-script", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            scriptText,
-            modelId: state.selectedModelId,
-            soulId: state.selectedSoulId || "soul-kaelen",
-            secondarySoulId: state.selectedSecondarySoulId || "soul-elara",
-            lensId: state.selectedLensId,
-            lutId: state.selectedLutId,
-            physicsId: state.selectedPhysicsId,
-            durationPerSceneSec: state.durationSec || 60,
-            apiKeys: state.apiKeys
-          })
+        const data = await api("/api/movie/from-script", {
+          scriptText,
+          modelId: state.selectedModelId,
+          soulId: state.selectedSoulId || "soul-kaelen",
+          secondarySoulId: state.selectedSecondarySoulId || "soul-elara",
+          lensId: state.selectedLensId,
+          lutId: state.selectedLutId,
+          physicsId: state.selectedPhysicsId,
+          durationPerSceneSec: state.durationSec || 10,
+          aspectRatio: state.aspectRatio,
+          renderQuality: state.renderQuality,
+          apiKeys: state.apiKeys
         });
-        const data = await res.json();
         if (data.generations) {
           state.generations = data.generations;
           state.generations.forEach(ensureClipMediaLoaded);
@@ -1751,13 +1772,11 @@ function renderTimeline() {
         }
         if (data.movie && banner) {
           const m = data.movie;
-          const mMins = Math.floor(m.totalDurationSec / 60);
-          const mSecs = m.totalDurationSec % 60;
           banner.classList.remove("hidden");
           banner.innerHTML = `
             <div>
-              <strong style="color:var(--accent-emerald);font-size:13px;">✓ Script-to-Movie Complete (${m.clipsCount} Scenes Generated &amp; Stitched • ${mMins}m ${mSecs}s Total)</strong>
-              <div style="font-size:11px;color:var(--text-secondary);">Encoded as a real multi-scene H.264 + AAC .MP4 movie with locked Character Soul ID, 180° Eyeline, Physics &amp; Master Color LUT.</div>
+              <strong style="color:var(--accent-emerald);font-size:13px;">✓ Script-to-Movie Complete (${m.clipsCount} Scenes Generated &amp; Stitched • ${formatDuration(m.totalDurationSec)} Total)</strong>
+              <div style="font-size:11px;color:var(--text-secondary);">${data.clips.some((c) => c.isPreview) ? `${data.clips.filter((c) => c.isPreview).length} of ${data.clips.length} scenes are local previews, not AI video. ${esc(data.clips.find((c) => c.isPreview).notice?.replace("This is a preview, not AI video. ", ""))}` : "H.264 + AAC .MP4 with matched characters, lens and color."}</div>
             </div>
             <div style="display:flex;gap:8px;">
               <button class="btn-ghost" onclick="syncNativeVideoPlayer('${m.mp4Url}', true)">Play Stitched Movie</button>
@@ -1769,7 +1788,7 @@ function renderTimeline() {
         renderGallery();
         renderTimeline();
       } catch (err) {
-        console.error("Script-to-movie failed:", err);
+        showToast(`Script-to-movie failed: ${err.message}`, "error");
       } finally {
         scriptMovieBtn.disabled = false;
         scriptMovieBtn.textContent = "1-Click Script → Full Movie (.MP4)";
@@ -1788,17 +1807,12 @@ function renderTimeline() {
       autoPatchBtn.textContent = "Recognizing Scenes & Auto-Patching...";
 
       try {
-        const res = await fetch("/api/movie/auto-patch", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            originalStory,
-            modelId: state.selectedModelId,
-            generateBridgeClip: true,
-            apiKeys: state.apiKeys
-          })
+        const data = await api("/api/movie/auto-patch", {
+          originalStory,
+          modelId: state.selectedModelId,
+          generateBridgeClip: true,
+          apiKeys: state.apiKeys
         });
-        const data = await res.json();
         if (data.generations) {
           state.generations = data.generations;
           state.generations.forEach(ensureClipMediaLoaded);
@@ -1814,10 +1828,10 @@ function renderTimeline() {
         if (reportBox && data.recognizedScenes) {
           reportBox.classList.remove("hidden");
           const scenesHtml = data.recognizedScenes
-            .map((s) => `<li><strong>Scene #${s.shotNumber}:</strong> Recognized <em>${s.setting}</em> (${s.lighting}) • Character: ${s.character}</li>`)
+            .map((s) => `<li><strong>Scene #${s.shotNumber}:</strong> Recognized <em>${s.setting}</em> (${s.lighting}) • Character: ${esc(s.character)}</li>`)
             .join("");
           const patchesHtml = (data.patchesApplied || [])
-            .map((p) => `<li style="color:var(--accent-emerald);">✓ ${p}</li>`)
+            .map((p) => `<li style="color:var(--accent-emerald);">✓ ${esc(p)}</li>`)
             .join("");
           reportBox.innerHTML = `
             <div style="font-weight:700;color:var(--accent-gold);margin-bottom:6px;">SCENE RECOGNITION &amp; STORY AUTO-PATCH COMPLETE</div>
@@ -1830,7 +1844,7 @@ function renderTimeline() {
         renderGallery();
         renderTimeline();
       } catch (err) {
-        console.error("Auto-patch failed:", err);
+        showToast(`Auto-patch failed: ${err.message}`, "error");
       } finally {
         autoPatchBtn.disabled = false;
         autoPatchBtn.textContent = "Recognize Scenes & Auto-Patch Story";
@@ -1847,22 +1861,15 @@ function renderTimeline() {
       const banner = document.getElementById("stitchedMovieBanner");
 
       try {
-        const res = await fetch("/api/movie/stitch", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            title: "Dafeild Master Movie"
-          })
+        const data = await api("/api/movie/stitch", {
+          title: "Dafeild Master Movie"
         });
-        const data = await res.json();
         if (data.movie && banner) {
           const m = data.movie;
-          const mMins = Math.floor(m.totalDurationSec / 60);
-          const mSecs = m.totalDurationSec % 60;
           banner.classList.remove("hidden");
           banner.innerHTML = `
             <div>
-              <strong style="color:var(--accent-emerald);font-size:13px;">✓ Full Movie Stitched (${m.clipsCount} Scenes • ${mMins}m ${mSecs}s Total)</strong>
+              <strong style="color:var(--accent-emerald);font-size:13px;">✓ Full Movie Stitched (${m.clipsCount} Scenes • ${formatDuration(m.totalDurationSec)} Total)</strong>
               <div style="font-size:11px;color:var(--text-secondary);">All scenes combined into a single multi-scene H.264 (avc1) + Stereo AAC .MP4 movie file on disk.</div>
             </div>
             <div style="display:flex;gap:8px;">
@@ -1873,7 +1880,7 @@ function renderTimeline() {
           syncNativeVideoPlayer(m.mp4Url, true);
         }
       } catch (err) {
-        console.error("Stitch movie failed:", err);
+        showToast(`Stitching failed: ${err.message}`, "error");
       } finally {
         stitchBtn.disabled = false;
         stitchBtn.textContent = "Stitch Full Movie (.MP4)";
@@ -2085,7 +2092,7 @@ function initCinemaViewport() {
       ctx.fillStyle = "rgba(245, 158, 11, 0.9)";
       ctx.font = "600 13px 'JetBrains Mono', monospace";
       ctx.textAlign = "center";
-      ctx.fillText("FETCHING REAL AI FRAME FROM FLUX ENGINE...", W / 2, H / 2);
+      ctx.fillText("LOADING VIDEO...", W / 2, H / 2);
       ctx.textAlign = "left";
     }
 
@@ -2269,16 +2276,15 @@ function initKeyboardShortcuts() {
         }
       }
     }
-    if (e.key === " " && e.target.tagName !== "INPUT" && e.target.tagName !== "TEXTAREA") {
+    if (e.key === " " && !["INPUT", "TEXTAREA", "BUTTON", "SELECT"].includes(e.target.tagName)) {
       e.preventDefault();
-      state.isPlaying = !state.isPlaying;
+      document.getElementById("playPauseBtn").click();
     }
     if (e.key === "ArrowLeft" && e.target.tagName !== "INPUT" && e.target.tagName !== "TEXTAREA") {
-      state.playheadTime = Math.max(0, state.playheadTime - 1 / 24);
+      document.getElementById("stepBackBtn").click();
     }
     if (e.key === "ArrowRight" && e.target.tagName !== "INPUT" && e.target.tagName !== "TEXTAREA") {
-      const dur = state.activeClip?.durationSec || state.durationSec || 5;
-      state.playheadTime = Math.min(dur, state.playheadTime + 1 / 24);
+      document.getElementById("stepForwardBtn").click();
     }
   });
 }
@@ -2431,13 +2437,13 @@ function renderSoulVault() {
       <div class="soul-dossier-card" style="--soul-color:${s.avatarColor}">
         <div class="soul-card-head">
           <div>
-            <h4 class="soul-name-title">🧬 ${s.name}</h4>
-            <span class="soul-seed-code">${s.role} • SEED: ${s.seed}</span>
+            <h4 class="soul-name-title">🧬 ${esc(s.name)}</h4>
+            <span class="soul-seed-code">${esc(s.role)} • SEED: ${s.seed}</span>
           </div>
           <span class="soul-lock-pill">Lock ${Math.round(s.consistencyWeight * 100)}%</span>
         </div>
 
-        <p class="soul-prompt-box">${s.appearancePrompt}</p>
+        <p class="soul-prompt-box">${esc(s.appearancePrompt)}</p>
 
         <div class="soul-tags-cluster">
           ${(s.referenceTags || []).map((t) => `<span class="shot-tag">${t}</span>`).join("")}
@@ -2609,13 +2615,13 @@ function renderMcpHub() {
     e.preventDefault();
     const name = document.getElementById("extMcpName").value;
     const endpoint = document.getElementById("extMcpUrl").value;
-    const res = await fetch("/api/mcp/servers", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, endpoint })
-    });
-    const data = await res.json();
-    state.connectedMcpServers = data.connectedMcpServers || [];
+    try {
+      const data = await api("/api/mcp/servers", { name, endpoint });
+      state.connectedMcpServers = data.connectedMcpServers || [];
+      if (!data.server.verified) showToast(`Could not verify ${name}: ${data.server.error}`, "warn");
+    } catch (err) {
+      return showToast(`Could not add the server: ${err.message}`, "error");
+    }
     document.getElementById("connectExternalMcpForm").reset();
     renderConnectedMcp();
   };
@@ -2629,9 +2635,9 @@ function renderConnectedMcp() {
       return `
         <div class="connected-item">
           <div>
-            <strong style="color:var(--text-primary)">${s.name}</strong>
-            <div style="font-size:10.5px;color:var(--text-tertiary);font-family:var(--font-mono);">${s.endpoint}</div>
-            ${s.error ? `<div style="font-size:10px;color:var(--accent-ruby);">Probe: ${s.error}</div>` : ""}
+            <strong style="color:var(--text-primary)">${esc(s.name)}</strong>
+            <div style="font-size:10.5px;color:var(--text-tertiary);font-family:var(--font-mono);">${esc(s.endpoint)}</div>
+            ${s.error ? `<div style="font-size:10px;color:var(--accent-ruby);">Probe: ${esc(s.error)}</div>` : ""}
           </div>
           <span class="shot-tag" style="color:${ok ? 'var(--accent-emerald)' : 'var(--accent-gold)'}">
             ${ok ? `Verified (${s.toolsCount || 0} tools)` : "Unverified"}
@@ -3065,16 +3071,8 @@ function initSplitCompareModal() {
 
     try {
       const [resA, resB] = await Promise.all([
-        fetch("/api/generate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...basePayload, modelId: modelA })
-        }).then((r) => r.json()),
-        fetch("/api/generate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...basePayload, modelId: modelB })
-        }).then((r) => r.json())
+        api("/api/generate", { ...basePayload, modelId: modelA }),
+        api("/api/generate", { ...basePayload, modelId: modelB })
       ]);
 
       clipA = resA.clip;
@@ -3089,7 +3087,12 @@ function initSplitCompareModal() {
 
       pickA.disabled = !clipA;
       pickB.disabled = !clipB;
-      statusEl.innerHTML = "✅ Both renders ready! Watch them side-by-side and pick the winner.";
+      statusEl.textContent =
+        clipA.isPreview && clipB.isPreview
+          ? `⚠ Both shots are local previews, so this does not compare the models. ${clipA.notice}`
+          : clipA.providerUsed === clipB.providerUsed
+          ? `⚠ Both shots were made by the same engine (${clipA.providerUsed}). Add provider keys to compare the models themselves.`
+          : "✅ Both renders ready! Watch them side-by-side and pick the winner.";
       await refreshCatalogAssetsSilently();
     } catch (err) {
       statusEl.textContent = `❌ Comparison failed: ${err.message}`;
@@ -3266,43 +3269,53 @@ function initPricingPlansModal() {
   document.querySelectorAll(".btn-tier-select").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const planId = btn.getAttribute("data-plan-id");
-      state.activePricingPlan = planId;
-      localStorage.setItem("dafeild_pricing_plan", planId);
-
       btn.disabled = true;
-      const originalText = btn.textContent;
       btn.textContent = "Connecting Checkout...";
 
       try {
-        const res = await fetch("/api/billing/checkout", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ planId })
-        });
-        const data = await res.json();
+        const data = await api("/api/billing/checkout", { planId });
         if (data.checkoutUrl) {
           window.location.href = data.checkoutUrl; // real Stripe Checkout
           return;
         }
-        if (!data.ok) {
-          alert(`Checkout unavailable: ${data.error}`);
-        } else if (planId === "free") {
-          updateActivePlanUI();
-          modal.classList.add("hidden");
-        }
+        setPlan("free");
+        modal.classList.add("hidden");
       } catch (err) {
-        console.error("Billing error:", err);
+        showToast(`Checkout unavailable: ${err.message}`, "error");
       } finally {
         btn.disabled = false;
-        btn.textContent = originalText;
+        updateActivePlanUI();
       }
     });
   });
 
-  const savedPlan = localStorage.getItem("dafeild_pricing_plan");
-  if (savedPlan && openBtn) {
+  function setPlan(plan) {
+    state.activePricingPlan = plan;
     const labels = { free: "💎 Community Free", pro: "💎 Director Pro", studio: "💎 Studio Ultra" };
-    openBtn.textContent = labels[savedPlan] || "💎 Plans & Credits";
+    if (openBtn) openBtn.textContent = labels[plan] || "💎 Plans & Credits";
+    updateActivePlanUI();
+  }
+
+  // A plan only becomes active once Stripe itself says the checkout session was paid
+  async function confirmPlan(sessionId) {
+    const { ok, plan } = await api(`/api/billing/session?id=${encodeURIComponent(sessionId)}`, undefined, "GET");
+    if (!ok) return false;
+    localStorage.setItem("dafeild_checkout_session", sessionId);
+    setPlan(plan);
+    return true;
+  }
+
+  const query = new URLSearchParams(window.location.search);
+  const returned = query.get("checkout");
+  const sessionId = query.get("session_id") || localStorage.getItem("dafeild_checkout_session");
+  if (returned) window.history.replaceState(null, "", window.location.pathname);
+  if (returned === "cancel") showToast("Checkout cancelled. You have not been charged.");
+  if (sessionId) {
+    confirmPlan(sessionId)
+      .then((paid) => {
+        if (returned === "success") showToast(paid ? "Payment confirmed. Your plan is active." : "Stripe has not confirmed this payment yet.", paid ? "info" : "warn");
+      })
+      .catch((err) => showToast(`Could not check your plan: ${err.message}`, "warn"));
   }
 }
 

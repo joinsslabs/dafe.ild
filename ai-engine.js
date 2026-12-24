@@ -1,12 +1,9 @@
 /**
- * Dafeild Studio — Real AI Video (.MP4) & Multi-Keyframe Execution Engine + Live AI LLM & MCP Client
- * Performs genuine HTTP/HTTPS requests and FFmpeg H.264 + AAC encoding:
- *  1. Google Gemini API (gemini-omni-1.2-flash & AI Studio Free Tier)
- *  2. Free Keyless AI LLM (https://text.pollinations.ai/openai) for Scene Recognition, Continuity & Beat Breakdown
- *  3. Free Keyless Multi-Keyframe Flux Synthesis + Real 24fps FFmpeg H.264 (avc1/yuv420p) + Stereo AAC .MP4 Encoding
- *  4. Fal.ai Serverless Video API (Wan 2.1/2.2, LTX-Video, HunyuanVideo, CogVideoX) -> .mp4
- *  5. HuggingFace Inference API -> .mp4
- *  6. Local ComfyUI HTTP Bridge (POST /prompt + /history polling)
+ * Dafeild Studio — generation engine and provider clients
+ *
+ * Order: the provider that matches the chosen model and has a key -> free HuggingFace ZeroGPU
+ * Spaces -> local animatic preview. The preview is not AI video and is always flagged with
+ * isPreview, together with the reason no AI provider produced a clip.
  */
 
 const http = require("http");
@@ -14,19 +11,19 @@ const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
-const { createMp4FromJpegBuffer, createMultiClipMovieMp4 } = require("./mp4-muxer");
 const {
   getFfmpegBinary,
+  probeMedia,
   processRawDiffusionVideo,
   encodeRealH264Mp4FromFrames,
-  encodeFallbackH264Mp4,
+  encodeAnimaticMp4,
   stitchRealH264MovieMp4
 } = require("./ffmpeg-engine");
+const { RENDERS_DIR } = require("./paths");
 
-const RENDERS_DIR = path.join(__dirname, "public", "renders");
-if (!fs.existsSync(RENDERS_DIR)) {
-  fs.mkdirSync(RENDERS_DIR, { recursive: true });
-}
+// Set DAFEILD_OFFLINE=1 to never contact the free cloud services.
+const isOffline = () => process.env.DAFEILD_OFFLINE === "1";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function rawRequest(urlStr, options = {}, bodyPayload = null, timeoutMs = 45000, redirectsLeft = 4) {
   return new Promise((resolve, reject) => {
@@ -55,6 +52,10 @@ function rawRequest(urlStr, options = {}, bodyPayload = null, timeoutMs = 45000,
       ) {
         const nextUrl = new URL(res.headers.location, parsed).toString();
         res.resume();
+        if (new URL(nextUrl).host !== parsed.host && options.headers) {
+          const { Authorization, ...safe } = options.headers; // never forward credentials to another host
+          options = { ...options, headers: safe };
+        }
         return resolve(rawRequest(nextUrl, options, bodyPayload, timeoutMs, redirectsLeft - 1));
       }
 
@@ -88,7 +89,7 @@ function rawRequest(urlStr, options = {}, bodyPayload = null, timeoutMs = 45000,
   });
 }
 
-async function downloadToRenders(urlStr, filename, headers = {}, timeoutMs = 14000) {
+async function downloadToRenders(urlStr, filename, headers = {}, timeoutMs = 120000) {
   const res = await rawRequest(urlStr, { method: "GET", headers }, null, timeoutMs);
   if (res.statusCode < 200 || res.statusCode >= 300) {
     throw new Error(`HTTP ${res.statusCode} downloading ${urlStr}`);
@@ -123,7 +124,9 @@ async function callFreeAiLlm(systemPrompt, userPrompt, geminiKey = null) {
     } catch (_) {}
   }
 
-  // 100% Free Keyless AI LLM via Pollinations OpenAI endpoint
+  if (isOffline()) throw new Error("Offline mode");
+
+  // Free keyless LLM (text only) via the Pollinations OpenAI-compatible endpoint
   const res = await rawRequest(
     "https://text.pollinations.ai/openai",
     {
@@ -155,7 +158,6 @@ const FAL_ENDPOINTS = {
   "higgsfield-speak-act1": "https://fal.run/fal-ai/ltx-video",
   "kling-2.0-master": "https://fal.run/fal-ai/kling-video/v1.6/pro/text-to-video",
   "runway-gen4-turbo": "https://fal.run/fal-ai/runway-gen3/turbo/image-to-video",
-  "openai-sora-2-pro": "https://fal.run/fal-ai/hunyuan-video",
   "luma-ray-2-dream-machine": "https://fal.run/fal-ai/luma-dream-machine/ray-2",
   "google-veo-3-pro": "https://fal.run/fal-ai/veo3",
   "kling-2.1-master": "https://fal.run/fal-ai/kling-video/v2.1/master/text-to-video",
@@ -188,9 +190,7 @@ async function dispatchFalVideo(clipId, compiled, body, falKey) {
     aspect_ratio: body.aspectRatio === "9:16" ? "9:16" : "16:9"
   };
 
-  if (body.keyframeDataUrl && body.keyframeDataUrl.startsWith("http")) {
-    payload.image_url = body.keyframeDataUrl;
-  }
+  if (body.keyframeDataUrl) payload.image_url = body.keyframeDataUrl; // Fal accepts URLs and data URIs
 
   const res = await rawRequest(
     endpoint,
@@ -202,7 +202,7 @@ async function dispatchFalVideo(clipId, compiled, body, falKey) {
       }
     },
     payload,
-    120000
+    600000 // fal.run is synchronous; high-end models take minutes
   );
 
   if (res.statusCode >= 200 && res.statusCode < 300) {
@@ -218,7 +218,7 @@ async function dispatchFalVideo(clipId, compiled, body, falKey) {
         videoUrl: dl.publicUrl,
         mp4Url: dl.publicUrl,
         remoteVideoUrl,
-        providerUsed: `Fal.ai Live GPU (${compiled.model.name})`,
+        providerUsed: `Fal.ai (${new URL(endpoint).pathname.slice(1)})`,
         mode: "cloud-mp4"
       };
     }
@@ -265,27 +265,41 @@ async function dispatchHuggingFace(clipId, compiled, body, hfToken) {
   throw new Error(`HuggingFace Inference HTTP ${res.statusCode}: ${res.text().slice(0, 200)}`);
 }
 
-async function dispatchLocalComfyUI(clipId, workflowJson, comfyUrl) {
+/** Queues the workflow on a ComfyUI server, waits for it to finish and downloads the video. */
+async function dispatchLocalComfyUI(clipId, workflow, comfyUrl, { timeoutMs = 30 * 60000, pollMs = 2000 } = {}) {
   const baseUrl = comfyUrl.replace(/\/+$/, "");
   const res = await rawRequest(
     `${baseUrl}/prompt`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" }
-    },
-    { prompt: workflowJson.nodes },
+    { method: "POST", headers: { "Content-Type": "application/json" } },
+    { prompt: workflow },
     15000
   );
-  if (res.statusCode >= 200 && res.statusCode < 300) {
-    const data = res.json();
-    return {
-      ok: true,
-      comfyPromptId: data.prompt_id,
-      providerUsed: `Local ComfyUI (${baseUrl}) — Job #${data.prompt_id}`,
-      mode: "comfyui-queued"
-    };
+  if (res.statusCode < 200 || res.statusCode >= 300) {
+    throw new Error(`ComfyUI rejected the workflow (HTTP ${res.statusCode}): ${res.text().slice(0, 400)}`);
   }
-  throw new Error(`ComfyUI at ${baseUrl} returned HTTP ${res.statusCode}`);
+  const promptId = res.json().prompt_id;
+  if (!promptId) throw new Error("ComfyUI did not return a prompt_id");
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await sleep(pollMs);
+    const poll = await rawRequest(`${baseUrl}/history/${promptId}`, {}, null, 15000);
+    const job = poll.statusCode === 200 ? poll.json()[promptId] : null;
+    if (!job) continue;
+    if (job.status?.status_str === "error") {
+      const failure = (job.status.messages || []).find((m) => m[0] === "execution_error");
+      throw new Error(`ComfyUI job failed: ${failure?.[1]?.exception_message || "see the ComfyUI console"}`);
+    }
+    const files = Object.values(job.outputs || {}).flatMap((o) => Object.values(o).filter(Array.isArray).flat());
+    const video = files.find((f) => f && /\.(mp4|webm|mov|mkv)$/i.test(f.filename || ""));
+    if (video) {
+      const q = new URLSearchParams({ filename: video.filename, subfolder: video.subfolder || "", type: video.type || "output" });
+      const dl = await downloadToRenders(`${baseUrl}/view?${q}`, `${clipId}.mp4`);
+      return { ok: true, videoUrl: dl.publicUrl, mp4Url: dl.publicUrl, providerUsed: `ComfyUI (${baseUrl})`, mode: "cloud-mp4" };
+    }
+    if (job.status?.completed) throw new Error("ComfyUI finished without producing a video file");
+  }
+  throw new Error("ComfyUI job timed out");
 }
 
 /**
@@ -336,17 +350,18 @@ async function dispatchGoogleGeminiFlow(clipId, compiled, body, geminiKey) {
           framePaths: [jpgPath],
           destMp4Path: mp4Path,
           durationSec: Number(body.durationSec || 10),
-          cameraStack: (compiled.cameras || []).map((c) => c.id),
-          lutId: compiled.lut ? compiled.lut.id : "kodak-2383",
-          aspectRatio: body.aspectRatio || "2.39:1"
+          lutId: compiled.lut.id,
+          aspectRatio: body.aspectRatio || "2.39:1",
+        quality: body.renderQuality,
+          prompt: body.prompt
         });
         return {
           ok: true,
           frameUrl: `/renders/${jpgFile}`,
           videoUrl: `/renders/${mp4File}`,
           mp4Url: `/renders/${mp4File}`,
-          providerUsed: `Google Gemini Free Tier (${modelName} + FFmpeg H.264 MP4)`,
-          mode: "ai-mp4"
+          providerUsed: `Google Gemini still image (${modelName})`,
+          mode: "still-mp4"
         };
       }
     }
@@ -355,275 +370,198 @@ async function dispatchGoogleGeminiFlow(clipId, compiled, body, geminiKey) {
 }
 
 /**
- * Helper to call any Gradio 5 SSE endpoint (/gradio_api/call/<fn>) and return the completed JSON payload
+ * Runs a named endpoint of a HuggingFace Space through Gradio's queue. The queue protocol is used
+ * rather than /call because /call hides the reason for a failure (for example an exhausted quota).
  */
-function callGradioSpaceSse(callUrl, dataArray, timeoutMs = 45000, hfToken = "") {
-  return new Promise(async (resolve, reject) => {
-    let settled = false;
-    const finish = (fn, val) => {
-      if (!settled) {
-        settled = true;
-        fn(val);
-      }
+async function callGradioSpace(baseUrl, apiName, data, { timeoutMs = 180000, hfToken = "" } = {}) {
+  const auth = hfToken ? { Authorization: `Bearer ${hfToken}` } : {};
+  const json = { "Content-Type": "application/json", ...auth };
+  const cfg = await rawRequest(`${baseUrl}/config`, { headers: auth }, null, 20000);
+  if (cfg.statusCode !== 200) throw new Error(`Space is unavailable (HTTP ${cfg.statusCode})`);
+  const fn = (cfg.json().dependencies || []).find((d) => d.api_name === apiName);
+  if (!fn) throw new Error(`Space no longer offers "${apiName}"`);
+
+  const session = Math.random().toString(36).slice(2, 12);
+  const join = await rawRequest(
+    `${baseUrl}/gradio_api/queue/join`,
+    { method: "POST", headers: json },
+    { data, fn_index: fn.id, session_hash: session },
+    20000
+  );
+  if (join.statusCode !== 200) throw new Error(`Space refused the job (HTTP ${join.statusCode}): ${join.text().slice(0, 160)}`);
+
+  return new Promise((resolve, reject) => {
+    const url = new URL(`${baseUrl}/gradio_api/queue/data?session_hash=${session}`);
+    const req = (url.protocol === "https:" ? https : http).get(url, { headers: { Accept: "text/event-stream", ...auth } });
+    const timer = setTimeout(() => done(reject, new Error("Space timed out")), timeoutMs);
+    const done = (settle, value) => {
+      clearTimeout(timer);
+      req.destroy();
+      settle(value);
     };
-    const authHeaders = hfToken ? { Authorization: `Bearer ${hfToken}` } : {};
-    try {
-      const postRes = await rawRequest(
-        callUrl,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", ...authHeaders }
-        },
-        { data: dataArray },
-        15000
-      );
-      if (postRes.statusCode < 200 || postRes.statusCode >= 300) {
-        return finish(reject, new Error(`Gradio POST ${postRes.statusCode}`));
-      }
-      const postJson = postRes.json();
-      const eventId = postJson?.event_id;
-      if (!eventId) {
-        return finish(reject, new Error("Missing Gradio event_id"));
-      }
-
-      const sseUrl = new URL(`${callUrl}/${eventId}`);
-      const req = https.request(
-        sseUrl,
-        {
-          method: "GET",
-          headers: {
-            "User-Agent": "Dafeild-Studio/2.5",
-            Accept: "text/event-stream",
-            ...authHeaders
-          },
-          timeout: timeoutMs
-        },
-        (res) => {
-          let buf = "";
-          res.on("data", (chunk) => {
-            buf += chunk.toString("utf8");
-            const completeMatch = buf.match(/event:\s*complete\r?\ndata:\s*(\[[\s\S]*?\])\r?\n/);
-            if (completeMatch) {
-              req.destroy();
-              try {
-                const parsed = JSON.parse(completeMatch[1]);
-                return finish(resolve, parsed);
-              } catch (e) {
-                return finish(reject, e);
-              }
-            }
-            if (/event:\s*error\r?\ndata:/.test(buf)) {
-              req.destroy();
-              return finish(reject, new Error("Gradio SSE returned event: error"));
-            }
-          });
-          res.on("end", () => {
-            const completeMatch = buf.match(/event:\s*complete\r?\ndata:\s*(\[[\s\S]*?\])/);
-            if (completeMatch) {
-              try {
-                return finish(resolve, JSON.parse(completeMatch[1]));
-              } catch (e) {}
-            }
-            finish(reject, new Error("Gradio SSE ended before complete"));
-          });
+    req.on("error", (err) => done(reject, err));
+    req.on("response", (res) => {
+      let buf = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        buf += chunk;
+        const lines = buf.split("\n");
+        buf = lines.pop();
+        for (const line of lines) {
+          if (!line.startsWith("data:")) continue;
+          let msg;
+          try {
+            msg = JSON.parse(line.slice(5));
+          } catch (_) {
+            continue;
+          }
+          if (msg.msg === "process_completed") {
+            if (msg.success) return done(resolve, msg.output.data);
+            return done(reject, new Error(msg.output?.error || msg.title || "The Space reported an error"));
+          }
+          if (msg.msg === "unexpected_error") return done(reject, new Error(msg.message || "The Space reported an error"));
         }
-      );
-      req.on("error", (e) => finish(reject, e));
-      req.on("timeout", () => {
-        req.destroy();
-        finish(reject, new Error("Gradio SSE timed out"));
       });
-      req.end();
-    } catch (err) {
-      finish(reject, err);
-    }
+      res.on("end", () => done(reject, new Error("Space closed the connection early")));
+    });
   });
 }
 
-let cloudGpuRoundRobin = 0;
-
-/**
- * Dispatches to 100% Free Keyless Cloud GPU Text-to-Video Diffusion Spaces (LTX-Video Distilled / Upsampler LTX-Video)
- * Returns a genuine temporal AI-generated diffusion video (.mp4) where subjects, water, lights, and camera move!
- */
-async function dispatchFreeCloudGpuTextToVideo(clipId, compiled, body) {
-  const seed =
-    ((compiled.soul ? compiled.soul.seed : 10000) + Math.floor(1000 + Math.random() * 89999)) %
-    999999;
-
-  const hfToken = (body?.apiKeys?.hfToken || process.env.HF_TOKEN || "").trim();
-  const gpuTimeoutMs = hfToken ? 55000 : 45000;
-
-  const soulDesc = compiled.soul ? `${compiled.soul.appearancePrompt}, ` : "";
-  const secSoulDesc = compiled.secondarySoul ? `with ${compiled.secondarySoul.appearancePrompt}, ` : "";
-  const camNames = (compiled.cameras || []).map((c) => c.name).join(" and ") || "cinematic camera tracking";
-  const lensDesc = `${compiled.lens.name}`;
-
-  const diffusionPrompt = `${soulDesc}${secSoulDesc}${body.prompt}. Real cinematic motion video, natural movements, ${camNames}, shot on ${lensDesc}, authentic cinematography, clean sound`;
-  const negativePrompt = "worst quality, static image, frozen photo, ken burns zoom, camera zoom, blurry, jittery, distorted, audio gabble, garbled speech, robotic artifacts, watermark, gibberish text";
-
-  const providers = [
-    async () => {
-      const res = await callGradioSpaceSse(
-        "https://multimodalart-wan2-1-fast.hf.space/gradio_api/call/generate_video",
-        [null, diffusionPrompt, 512, 896, negativePrompt, 3, 1, 4, seed, false],
-        gpuTimeoutMs,
-        hfToken
-      );
-      const vidUrl = res?.[0]?.video?.url || res?.[0]?.url;
-      if (!vidUrl) throw new Error("No video URL from Wan 2.1 Fast ZeroGPU");
-      return { url: vidUrl, provider: "Wan 2.1 Fast ZeroGPU ($0.00)" };
+async function uploadToGradioSpace(baseUrl, filePath, hfToken = "") {
+  const boundary = `----dafeild${Date.now().toString(36)}`;
+  const name = path.basename(filePath);
+  const type = /\.png$/i.test(name) ? "image/png" : /\.webp$/i.test(name) ? "image/webp" : "image/jpeg";
+  const res = await rawRequest(
+    `${baseUrl}/gradio_api/upload`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": `multipart/form-data; boundary=${boundary}`,
+        ...(hfToken ? { Authorization: `Bearer ${hfToken}` } : {})
+      }
     },
-    async () => {
-      const res = await callGradioSpaceSse(
-        "https://zai-org-cogvideox-5b-space.hf.space/gradio_api/call/generate",
-        [diffusionPrompt, null, null, 0.8, seed, false, false],
-        gpuTimeoutMs,
-        hfToken
-      );
-      const vidUrl = res?.[0]?.video?.url || res?.[0]?.url;
-      if (!vidUrl) throw new Error("No video URL from CogVideoX-5B ZeroGPU");
-      return { url: vidUrl, provider: "CogVideoX-5B ZeroGPU ($0.00)" };
-    },
-    async () => {
-      const res = await callGradioSpaceSse(
-        "https://deeprat-ltx-video-zerogpu-optimized.hf.space/gradio_api/call/text_to_video",
-        [diffusionPrompt, negativePrompt, null, null, 512, 704, "text-to-video", 3, 9, seed, true, 1, true, false],
-        gpuTimeoutMs,
-        hfToken
-      );
-      const vidUrl = res?.[0]?.video?.url || res?.[0]?.url;
-      if (!vidUrl) throw new Error("No video URL from DeepRat LTX-Video Cloud GPU");
-      return { url: vidUrl, provider: "LTX-Video ZeroGPU Optimized ($0.00)" };
-    },
-    async () => {
-      const res = await callGradioSpaceSse(
-        "https://upsampler-ltx-video.hf.space/gradio_api/call/generate_video",
-        [null, diffusionPrompt, 3, false, seed, true, 512, 768],
-        gpuTimeoutMs,
-        hfToken
-      );
-      const vidUrl = res?.[0]?.url || res?.[0]?.video?.url;
-      if (!vidUrl) throw new Error("No video URL from Upsampler LTX-Video");
-      return { url: vidUrl, provider: "LTX-Video Fast Cloud GPU ($0.00)" };
-    },
-    async () => {
-      const res = await callGradioSpaceSse(
-        "https://lightricks-ltx-video-distilled.hf.space/gradio_api/call/text_to_video",
-        [diffusionPrompt, negativePrompt, null, null, 512, 704, "text-to-video", 3, 9, seed, true, 1, true],
-        gpuTimeoutMs,
-        hfToken
-      );
-      const vidUrl = res?.[0]?.video?.url || res?.[0]?.url;
-      if (!vidUrl) throw new Error("No video URL from Lightricks LTX-Video");
-      return { url: vidUrl, provider: "Lightricks LTX-Video Cloud GPU ($0.00)" };
-    }
-  ];
+    Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="${name}"\r\nContent-Type: ${type}\r\n\r\n`),
+      fs.readFileSync(filePath),
+      Buffer.from(`\r\n--${boundary}--\r\n`)
+    ]),
+    60000
+  );
+  if (res.statusCode !== 200) throw new Error(`Keyframe upload failed (HTTP ${res.statusCode})`);
+  return { path: res.json()[0], orig_name: name, meta: { _type: "gradio.FileData" } };
+}
 
-  // Route to matching HF Space first, then cascade through other live free Spaces on error/cooldown
-  const modelId = compiled?.model?.id || "";
-  let order = [...providers];
-  if (modelId.includes("wan-2.1") || modelId.includes("wan2-1")) {
-    order = [providers[0], providers[1], providers[2], providers[3], providers[4]];
-  } else if (modelId.includes("cogvideox-5b") || modelId.includes("cogvideox")) {
-    order = [providers[1], providers[0], providers[2], providers[3], providers[4]];
-  } else {
-    order = [providers[0], providers[1], providers[2], providers[3], providers[4]];
+const space = (name) => `https://${name}.hf.space`;
+
+/** Free ZeroGPU Spaces. `image` is an uploaded keyframe, or null for text-to-video. */
+const FREE_SPACES = [
+  {
+    name: "Wan 2.1 Fast",
+    models: ["wan", "higgsfield", "skyreels"],
+    needsImage: true,
+    baseUrl: space("multimodalart-wan2-1-fast"),
+    api: () => "generate_video",
+    data: (p) => [p.image, p.prompt, p.h, p.w, p.negative, p.seconds, 1, 4, p.seed, false]
+  },
+  {
+    name: "LTX-Video Distilled",
+    models: ["ltx"],
+    baseUrl: space("lightricks-ltx-video-distilled"),
+    api: (p) => (p.image ? "image_to_video" : "text_to_video"),
+    data: (p) => [p.prompt, p.negative, p.image, null, p.h, p.w, p.image ? "image-to-video" : "text-to-video", p.seconds, 9, p.seed, false, 1, true]
+  },
+  {
+    name: "LTX-Video ZeroGPU Optimized",
+    models: [],
+    baseUrl: space("deeprat-ltx-video-zerogpu-optimized"),
+    api: (p) => (p.image ? "image_to_video" : "text_to_video"),
+    data: (p) => [p.prompt, p.negative, p.image, null, p.h, p.w, p.image ? "image-to-video" : "text-to-video", p.seconds, 9, p.seed, false, 1, true, false]
+  },
+  {
+    name: "LTX-Video Fast",
+    models: [],
+    baseUrl: space("upsampler-ltx-video"),
+    api: () => "generate_video",
+    data: (p) => [p.image, p.prompt, p.seconds, false, p.seed, false, p.h, p.w]
   }
+];
 
-  let winner = null;
-  let lastErr = null;
-  for (const providerFn of order.slice(0, 3)) {
-    try {
-      winner = await providerFn();
-      if (winner && winner.url) break;
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-  if (!winner || !winner.url) {
-    throw lastErr || new Error("Cloud GPU Text-to-Video spaces busy");
-  }
-
-  const rawMp4File = `${clipId}-raw.mp4`;
-  const finalMp4File = `${clipId}.mp4`;
-  const jpgFile = `${clipId}.jpg`;
-
-  const dl = await downloadToRenders(winner.url, rawMp4File, {}, 18000);
-  const destMp4Path = path.join(RENDERS_DIR, finalMp4File);
-  const destJpgPath = path.join(RENDERS_DIR, jpgFile);
-
-  await processRawDiffusionVideo({
-    rawMp4Path: dl.destPath,
-    destMp4Path,
-    destJpgPath,
-    lutId: compiled.lut ? compiled.lut.id : "kodak-2383",
-    aspectRatio: body.aspectRatio || "2.39:1",
-    prompt: body.prompt || ""
-  });
-
-  return {
-    ok: true,
-    frameUrl: fs.existsSync(destJpgPath) ? `/renders/${jpgFile}` : null,
-    videoUrl: `/renders/${finalMp4File}`,
-    mp4Url: `/renders/${finalMp4File}`,
-    remoteVideoUrl: winner.url,
-    seed,
-    providerUsed: `Dafeild Text-to-Video Diffusion (${winner.provider})`,
-    mode: "cloud-mp4"
+async function dispatchFreeCloudGpu(clipId, compiled, body, keyframePath = null, spaces = FREE_SPACES) {
+  const hfToken = (body.apiKeys?.hfToken || process.env.HF_TOKEN || "").trim();
+  const [w, h] = body.aspectRatio === "9:16" ? [512, 896] : body.aspectRatio === "1:1" ? [640, 640] : [896, 512];
+  const actors = [compiled.soul, compiled.secondarySoul].filter(Boolean).map((s) => s.appearancePrompt);
+  const cameras = compiled.selectedCameras.map((c) => c.name).join(" and ") || "locked-off tripod";
+  const params = {
+    prompt: [...actors, body.prompt, "natural cinematic motion", `camera: ${cameras}`, `shot on ${compiled.lens.name}`].join(". "),
+    negative: "worst quality, static image, blurry, jittery, distorted, watermark, text",
+    seconds: Math.min(5, Math.max(2, Number(body.durationSec) || 3)),
+    seed: (compiled.soul ? compiled.soul.seed : Math.floor(Math.random() * 999999)) % 999999,
+    w,
+    h
   };
+
+  const usable = spaces.filter((s) => keyframePath || !s.needsImage);
+  const prefers = (s) => s.models.some((m) => compiled.model.id.includes(m));
+  const failures = [];
+  for (const target of [...usable.filter(prefers), ...usable.filter((s) => !prefers(s))]) {
+    try {
+      const image = keyframePath ? await uploadToGradioSpace(target.baseUrl, keyframePath, hfToken) : null;
+      const p = { ...params, image };
+      const out = await callGradioSpace(target.baseUrl, target.api(p), target.data(p), { hfToken });
+      const videoUrl = out?.[0]?.video?.url || out?.[0]?.url;
+      if (!videoUrl) throw new Error("Space returned no video");
+      const dl = await downloadToRenders(videoUrl, `${clipId}.mp4`, hfToken && new URL(videoUrl).host === new URL(target.baseUrl).host ? { Authorization: `Bearer ${hfToken}` } : {});
+      return {
+        ok: true,
+        videoUrl: dl.publicUrl,
+        mp4Url: dl.publicUrl,
+        seed: params.seed,
+        providerUsed: `HuggingFace ZeroGPU — ${target.name} (free)`,
+        isFree: true,
+        notice: prefers(target) ? null : `Made with ${target.name}: ${compiled.model.name.split("—")[0].trim()} was not available with your current keys.`,
+        mode: "cloud-mp4"
+      };
+    } catch (err) {
+      if (/quota|runs limit/i.test(err.message)) {
+        // Quota is per account/IP, so the other Spaces would refuse as well.
+        throw new Error(
+          hfToken
+            ? "Your free HuggingFace GPU quota is used up for now. Try again later or add a Fal/Replicate key."
+            : "The free GPU quota for anonymous use is exhausted. Add a free HuggingFace token (huggingface.co/settings/tokens) under API Keys."
+        );
+      }
+      failures.push(`${target.name}: ${err.message}`);
+    }
+  }
+  throw new Error(failures.join("; ") || "No free Space is available");
 }
 
-/**
- * Generates a real Text-to-Video MP4 based on the user's exact text prompt:
- *  1. First tries Live Cloud GPU Text-to-Video Diffusion (LTX-Video) if instant GPU quota is available.
- *  2. Generates progressive AI visual action beats (Wide Establishing -> Medium Action)
- *     from the user's prompt and encodes a 24fps H.264 (avc1/yuv420p) + Stereo AAC .MP4 video with FFmpeg!
- */
-async function generateFreeKeylessAiFrameAndMp4(clipId, compiled, body) {
-  // 1. Try Cloud GPU Text-to-Video Diffusion (Wan 2.1 Fast, CogVideoX-5B, LTX-Video)
-  let cloudNotice = null;
-  try {
-    return await dispatchFreeCloudGpuTextToVideo(clipId, compiled, body);
-  } catch (err) {
-    cloudNotice = `Free Cloud GPU notice: ${err.message}`;
-  }
-
-  // 2. High-Quality Direct Studio Synthesis:
-  // User mandate: "videos from pollination ai are poor lets skip that one and always generate high quality videos always"
-  // Completely skip Pollinations.AI. Render master-grade, genuine 24fps H.264 (avc1/yuv420p) + Stereo AAC .MP4!
-  const seed =
-    ((compiled.soul ? compiled.soul.seed : 100000) + Math.floor(1000 + Math.random() * 799999)) %
-    900000;
-
-  const mp4Filename = `${clipId}.mp4`;
-  const destMp4Path = path.join(RENDERS_DIR, mp4Filename);
-
-  await encodeFallbackH264Mp4({
-    destMp4Path,
+/** Local, non-AI storyboard preview. */
+async function renderAnimaticPreview(clipId, compiled, body) {
+  await encodeAnimaticMp4({
+    destMp4Path: path.join(RENDERS_DIR, `${clipId}.mp4`),
+    destJpgPath: path.join(RENDERS_DIR, `${clipId}.jpg`),
     durationSec: Number(body.durationSec || 6),
     aspectRatio: body.aspectRatio || "2.39:1",
-    lutId: compiled.lut ? compiled.lut.id : "kodak-2383",
-    prompt: body.prompt || ""
+        quality: body.renderQuality,
+    lutId: compiled.lut.id,
+    prompt: body.prompt || "",
+    cameraStack: compiled.selectedCameras,
+    cameraIntensity: Number(body.cameraIntensity ?? 0.85),
+    vfxId: compiled.vfx.id,
+    hasCharacter: Boolean(compiled.soul && compiled.soul.id !== "soul-aurum"),
+    seed: [...`${body.prompt}${clipId}`].reduce((a, c) => (Math.imul(a, 31) + c.charCodeAt(0)) >>> 0, 7)
   });
-
   return {
     ok: true,
-    frameUrl: null,
-    videoUrl: `/renders/${mp4Filename}`,
-    mp4Url: `/renders/${mp4Filename}`,
-    seed,
-    providerUsed: `Dafeild Master Cinema Engine (${compiled.model.name.split("—")[0].trim()})`,
-    mode: "cloud-mp4",
-    cloudNotice
+    frameUrl: `/renders/${clipId}.jpg`,
+    videoUrl: `/renders/${clipId}.mp4`,
+    mp4Url: `/renders/${clipId}.mp4`,
+    providerUsed: "Local animatic preview (not AI video)",
+    mode: "animatic",
+    isPreview: true
   };
 }
-
-// Minimal valid 1x1 JPEG fallback buffer
-const MINIMAL_JPEG_FALLBACK = Buffer.from(
-  "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=",
-  "base64"
-);
 
 async function dispatchOpenAISora(clipId, compiled, body, openaiKey) {
   const modelName = compiled.model.openaiModel || "sora-2";
@@ -641,7 +579,7 @@ async function dispatchOpenAISora(clipId, compiled, body, openaiKey) {
       model: modelName,
       prompt: compiled.compiledPrompt,
       size,
-      seconds: String(Math.min(12, Math.max(4, Number(body.durationSec || 8))))
+      seconds: String([4, 8, 12].find((s) => s >= Number(body.durationSec || 8)) || 12) // the API only accepts 4, 8 or 12
     },
     60000
   );
@@ -652,8 +590,8 @@ async function dispatchOpenAISora(clipId, compiled, body, openaiKey) {
   const jobId = job.id;
   if (!jobId) throw new Error("OpenAI Sora did not return a video job id");
 
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 3000));
+  for (let i = 0; i < 200; i++) {
+    await sleep(3000);
     const poll = await rawRequest(
       `https://api.openai.com/v1/videos/${jobId}`,
       { method: "GET", headers: { Authorization: `Bearer ${openaiKey}` } },
@@ -666,8 +604,7 @@ async function dispatchOpenAISora(clipId, compiled, body, openaiKey) {
         const dl = await downloadToRenders(
           `https://api.openai.com/v1/videos/${jobId}/content`,
           `${clipId}.mp4`,
-          { Authorization: `Bearer ${openaiKey}` },
-          45000
+          { Authorization: `Bearer ${openaiKey}` }
         );
         return {
           ok: true,
@@ -701,7 +638,7 @@ async function dispatchRunwayApi(clipId, compiled, body, runwayKey) {
       model: modelName,
       promptText: compiled.compiledPrompt.slice(0, 1000),
       ratio: body.aspectRatio === "9:16" ? "720:1280" : "1280:720",
-      duration: Math.min(10, Math.max(5, Number(body.durationSec || 5)))
+      duration: Number(body.durationSec || 5) > 5 ? 10 : 5
     },
     45000
   );
@@ -711,8 +648,8 @@ async function dispatchRunwayApi(clipId, compiled, body, runwayKey) {
   const taskId = res.json().id;
   if (!taskId) throw new Error("Runway API did not return a task id");
 
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 3000));
+  for (let i = 0; i < 200; i++) {
+    await sleep(3000);
     const poll = await rawRequest(
       `https://api.dev.runwayml.com/v1/tasks/${taskId}`,
       {
@@ -725,7 +662,7 @@ async function dispatchRunwayApi(clipId, compiled, body, runwayKey) {
     if (poll.statusCode >= 200 && poll.statusCode < 300) {
       const pData = poll.json();
       if (pData.status === "SUCCEEDED" && pData.output?.[0]) {
-        const dl = await downloadToRenders(pData.output[0], `${clipId}.mp4`, {}, 45000);
+        const dl = await downloadToRenders(pData.output[0], `${clipId}.mp4`);
         return {
           ok: true,
           videoUrl: dl.publicUrl,
@@ -768,185 +705,138 @@ async function dispatchReplicateVideo(clipId, compiled, body, replicateKey) {
   const pred = res.json();
   const vidUrl = Array.isArray(pred.output) ? pred.output[0] : pred.output;
   if (typeof vidUrl === "string" && vidUrl.startsWith("http")) {
-    const dl = await downloadToRenders(vidUrl, `${clipId}.mp4`, {}, 45000);
+    const dl = await downloadToRenders(vidUrl, `${clipId}.mp4`);
     return {
       ok: true,
       videoUrl: dl.publicUrl,
       mp4Url: dl.publicUrl,
       remoteVideoUrl: vidUrl,
-      providerUsed: `Replicate Cloud (${compiled.model.name})`,
+      providerUsed: "Replicate (Wan 2.1 720p)",
       mode: "cloud-mp4"
     };
   }
   throw new Error("Replicate prediction did not complete with a video URL");
 }
 
+function saveDataUrlImage(dataUrl, basename) {
+  const m = /^data:image\/(png|jpe?g|webp);base64,(.+)$/s.exec(dataUrl || "");
+  if (!m) return null;
+  const file = path.join(RENDERS_DIR, `${basename}.${m[1] === "jpeg" ? "jpg" : m[1]}`);
+  fs.writeFileSync(file, Buffer.from(m[2], "base64"));
+  return file;
+}
+
+/** Tries each provider the user has configured, best match for the chosen model first. */
+async function generateWithProviders(clipId, compiled, body, buildComfyWorkflowJson, keyframes, logs) {
+  const keys = body.apiKeys || {};
+  const { model } = compiled;
+  const gemini = keys.geminiKey || process.env.GEMINI_API_KEY;
+  const openai = keys.openaiKey || process.env.OPENAI_API_KEY;
+  const runway = keys.runwayKey || process.env.RUNWAY_API_KEY;
+  const comfy = keys.comfyUrl || process.env.COMFYUI_URL;
+  const fal = keys.falKey || process.env.FAL_KEY;
+  const replicate = keys.replicateKey || process.env.REPLICATE_API_TOKEN;
+  const hf = keys.hfToken || process.env.HF_TOKEN;
+
+  const attempts = [
+    ["Google Gemini", gemini && (model.id.startsWith("google-gemini") || model.geminiModel), () => dispatchGoogleGeminiFlow(clipId, compiled, body, gemini)],
+    ["OpenAI Sora", openai && (model.id.includes("sora") || model.openaiModel), () => dispatchOpenAISora(clipId, compiled, body, openai)],
+    ["Runway", runway && (model.id.includes("runway") || model.runwayModel), () => dispatchRunwayApi(clipId, compiled, body, runway)],
+    ["ComfyUI", /^https?:/.test(comfy || ""), () => dispatchLocalComfyUI(clipId, buildComfyWorkflowJson(compiled, body), comfy)],
+    ["Fal.ai", fal, () => dispatchFalVideo(clipId, compiled, body, fal)],
+    ["Replicate", replicate, () => dispatchReplicateVideo(clipId, compiled, body, replicate)],
+    ["HuggingFace Inference", hf && !keyframes.length, () => dispatchHuggingFace(clipId, compiled, body, hf)],
+    ["Free cloud GPU", !isOffline(), () => dispatchFreeCloudGpu(clipId, compiled, body, keyframes[0])]
+  ];
+  for (const [name, enabled, run] of attempts) {
+    if (!enabled) continue;
+    try {
+      return await run();
+    } catch (err) {
+      logs.push(`${name}: ${err.message}`);
+    }
+  }
+  return null;
+}
+
+/**
+ * Generates a clip and returns what was really produced: actual duration, which engine made it,
+ * and (for previews and stills) a notice explaining why it is not AI video.
+ */
 async function executeRealGeneration(clipId, compiled, body, buildComfyWorkflowJson) {
-  const apiKeys = body.apiKeys || {};
+  if (!getFfmpegBinary()) throw new Error("FFmpeg is not available. Run `npm install`, or set FFMPEG_PATH.");
   const logs = [];
+  const keyframes = [
+    saveDataUrlImage(body.keyframeDataUrl, `${clipId}-keyframe`),
+    saveDataUrlImage(body.endFrameDataUrl, `${clipId}-endframe`)
+  ].filter(Boolean);
+  const mp4 = path.join(RENDERS_DIR, `${clipId}.mp4`);
+  const jpg = path.join(RENDERS_DIR, `${clipId}.jpg`);
 
-  // If user uploaded a custom base64 keyframe image, save it and encode a real H.264 .mp4!
-  let uploadedKeyframePath = null;
-  let uploadedKeyframeUrl = null;
-  if (body.keyframeDataUrl && body.keyframeDataUrl.startsWith("data:image/")) {
-    const matches = body.keyframeDataUrl.match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
-    if (matches) {
-      const ext = matches[1] === "jpeg" ? "jpg" : matches[1];
-      const file = `${clipId}-keyframe.${ext}`;
-      const buf = Buffer.from(matches[2], "base64");
-      uploadedKeyframePath = path.join(RENDERS_DIR, file);
-      fs.writeFileSync(uploadedKeyframePath, buf);
-      // Also copy to `${clipId}.jpg` so thumbnail & stitcher find it
-      fs.writeFileSync(path.join(RENDERS_DIR, `${clipId}.jpg`), buf);
-      uploadedKeyframeUrl = `/renders/${file}`;
-      logs.push(`Saved uploaded keyframe image to ${uploadedKeyframeUrl}`);
-    }
-  }
-
-  // 1. Try Google Gemini API if geminiKey or GEMINI_API_KEY is available
-  const activeGeminiKey = apiKeys.geminiKey || process.env.GEMINI_API_KEY;
-  if (activeGeminiKey && (compiled.model.id.startsWith("google-gemini") || compiled.model.geminiModel)) {
+  let result = await generateWithProviders(clipId, compiled, body, buildComfyWorkflowJson, keyframes, logs);
+  if (result && result.mode === "cloud-mp4") {
+    const raw = path.join(RENDERS_DIR, `${clipId}-raw.mp4`);
+    fs.renameSync(mp4, raw);
     try {
-      const geminiRes = await dispatchGoogleGeminiFlow(clipId, compiled, body, activeGeminiKey);
-      return { ...geminiRes, logs };
-    } catch (err) {
-      logs.push(`Google Gemini API notice: ${err.message}`);
-    }
-  }
-
-  // 1b. Try OpenAI Sora API if openaiKey or OPENAI_API_KEY is available
-  const activeOpenaiKey = apiKeys.openaiKey || process.env.OPENAI_API_KEY;
-  if (activeOpenaiKey && (compiled.model.id.includes("sora") || compiled.model.openaiModel)) {
-    try {
-      const soraRes = await dispatchOpenAISora(clipId, compiled, body, activeOpenaiKey);
-      return { ...soraRes, logs };
-    } catch (err) {
-      logs.push(`OpenAI Sora API notice: ${err.message}`);
-    }
-  }
-
-  // 1c. Try RunwayML API if runwayKey or RUNWAY_API_KEY is available
-  const activeRunwayKey = apiKeys.runwayKey || process.env.RUNWAY_API_KEY;
-  if (activeRunwayKey && (compiled.model.id.includes("runway") || compiled.model.runwayModel)) {
-    try {
-      const runwayRes = await dispatchRunwayApi(clipId, compiled, body, activeRunwayKey);
-      return { ...runwayRes, logs };
-    } catch (err) {
-      logs.push(`RunwayML API notice: ${err.message}`);
-    }
-  }
-
-  // 2. Try Local ComfyUI if configured
-  if (apiKeys.comfyUrl && apiKeys.comfyUrl.startsWith("http")) {
-    try {
-      const wf = buildComfyWorkflowJson(compiled, body);
-      const comfyRes = await dispatchLocalComfyUI(clipId, wf, apiKeys.comfyUrl);
-      logs.push(`Dispatched to Local ComfyUI: ${comfyRes.comfyPromptId}`);
-    } catch (err) {
-      logs.push(`Local ComfyUI notice: ${err.message}`);
-    }
-  }
-
-  // 3. Try Fal.ai if user provided falKey or FAL_KEY
-  const activeFalKey = apiKeys.falKey || process.env.FAL_KEY;
-  if (activeFalKey) {
-    try {
-      const falRes = await dispatchFalVideo(clipId, compiled, body, activeFalKey);
-      return { ...falRes, logs };
-    } catch (err) {
-      logs.push(`Fal.ai notice: ${err.message}`);
-    }
-  }
-
-  // 3b. Try Replicate if user provided replicateKey or REPLICATE_API_TOKEN
-  const activeReplicateKey = apiKeys.replicateKey || process.env.REPLICATE_API_TOKEN;
-  if (activeReplicateKey) {
-    try {
-      const repRes = await dispatchReplicateVideo(clipId, compiled, body, activeReplicateKey);
-      return { ...repRes, logs };
-    } catch (err) {
-      logs.push(`Replicate notice: ${err.message}`);
-    }
-  }
-
-  // 4. Try HuggingFace Inference if user provided hfToken
-  if (apiKeys.hfToken) {
-    try {
-      const hfRes = await dispatchHuggingFace(clipId, compiled, body, apiKeys.hfToken);
-      return { ...hfRes, logs };
-    } catch (err) {
-      logs.push(`HuggingFace notice: ${err.message}`);
-    }
-  }
-
-  // 5. If user uploaded a keyframe image, encode a real H.264 MP4 from it!
-  if (uploadedKeyframeUrl && uploadedKeyframePath) {
-    const mp4Filename = `${clipId}.mp4`;
-    const destMp4Path = path.join(RENDERS_DIR, mp4Filename);
-    await encodeRealH264Mp4FromFrames({
-      framePaths: [uploadedKeyframePath],
-      destMp4Path,
-      durationSec: Number(body.durationSec || 8),
-      cameraStack: (compiled.cameras || []).map((c) => c.id),
-      lutId: compiled.lut ? compiled.lut.id : "kodak-2383",
-      aspectRatio: body.aspectRatio || "2.39:1"
-    });
-    return {
-      ok: true,
-      frameUrl: uploadedKeyframeUrl,
-      videoUrl: `/renders/${mp4Filename}`,
-      mp4Url: `/renders/${mp4Filename}`,
-      providerUsed: `Dafeild I2V Keyframe H.264 Animator (${compiled.model.name.split("—")[0].trim()})`,
-      mode: "ai-mp4",
-      logs
-    };
-  }
-
-  // 6. Execute 100% Free Keyless Multi-Beat AI Generation + FFmpeg H.264/AAC MP4 Encoder
-  try {
-    const freeRes = await generateFreeKeylessAiFrameAndMp4(clipId, compiled, body);
-    if (freeRes.cloudNotice) logs.push(freeRes.cloudNotice);
-    return { ...freeRes, logs };
-  } catch (err) {
-    logs.push(`Free AI Frame fetch notice: ${err.message}`);
-    const mp4Filename = `${clipId}.mp4`;
-    const destMp4Path = path.join(RENDERS_DIR, mp4Filename);
-    try {
-      await encodeFallbackH264Mp4({
-        destMp4Path,
-        durationSec: Number(body.durationSec || 6),
+      await processRawDiffusionVideo({
+        rawMp4Path: raw,
+        destMp4Path: mp4,
+        destJpgPath: jpg,
+        lutId: compiled.lut.id,
         aspectRatio: body.aspectRatio || "2.39:1",
-        lutId: compiled.lut ? compiled.lut.id : "kodak-2383"
+        quality: body.renderQuality,
+        prompt: body.prompt
       });
-    } catch (fbErr) {
-      logs.push(`Fallback encoder retry: ${fbErr.message}`);
-      // Retry once (CPU may be busy with a parallel render) — never ship a broken 1x2 MJPEG file
-      await encodeFallbackH264Mp4({
-        destMp4Path,
-        durationSec: 5,
-        aspectRatio: body.aspectRatio || "16:9",
-        lutId: "arri-logc3"
-      });
+      result.frameUrl = `/renders/${clipId}.jpg`;
+    } catch (err) {
+      logs.push(`${result.providerUsed} returned an unusable video: ${err.message}`);
+      fs.rmSync(raw, { force: true });
+      result = null;
     }
-    return {
+  }
+
+  const why = () => (logs.length ? logs[logs.length - 1] : "No AI video provider is configured.");
+  if (!result && keyframes.length) {
+    await encodeRealH264Mp4FromFrames({
+      framePaths: keyframes,
+      destMp4Path: mp4,
+      durationSec: Number(body.durationSec || 8),
+      lutId: compiled.lut.id,
+      aspectRatio: body.aspectRatio || "2.39:1",
+        quality: body.renderQuality,
+      prompt: body.prompt
+    });
+    result = {
       ok: true,
-      frameUrl: null,
-      videoUrl: `/renders/${mp4Filename}`,
-      mp4Url: `/renders/${mp4Filename}`,
-      providerUsed: `Dafeild Local H.264 Synth (${compiled.model.name.split("—")[0].trim()})`,
-      mode: "local-mp4",
-      logs
+      frameUrl: `/renders/${path.basename(keyframes[0])}`,
+      videoUrl: `/renders/${clipId}.mp4`,
+      mp4Url: `/renders/${clipId}.mp4`,
+      providerUsed: "Your keyframe held as video (not AI video)",
+      mode: "still-mp4",
+      isPreview: true
     };
   }
+  if (!result) result = await renderAnimaticPreview(clipId, compiled, body);
+  if (result.isPreview) result.notice = `This is a preview, not AI video. ${why()}`;
+
+  const { durationSec } = await probeMedia(mp4);
+  return {
+    ...result,
+    isPreview: Boolean(result.isPreview),
+    costUsd: result.isPreview || result.isFree || result.mode === "still-mp4" ? 0 : compiled.model.costPerClipUsd,
+    durationSec: Math.round(durationSec * 10) / 10,
+    logs
+  };
 }
 
 async function probeExternalMcpServer({ name, endpoint }) {
   if (endpoint.startsWith("http://") || endpoint.startsWith("https://")) {
+    const mcpHeaders = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
     const initRes = await rawRequest(
       endpoint,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" }
+        headers: mcpHeaders
       },
       {
         jsonrpc: "2.0",
@@ -960,12 +850,13 @@ async function probeExternalMcpServer({ name, endpoint }) {
       },
       10000
     );
+    if (initRes.headers["mcp-session-id"]) mcpHeaders["Mcp-Session-Id"] = initRes.headers["mcp-session-id"];
 
     const toolsRes = await rawRequest(
       endpoint,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" }
+        headers: mcpHeaders
       },
       {
         jsonrpc: "2.0",
@@ -976,9 +867,19 @@ async function probeExternalMcpServer({ name, endpoint }) {
       10000
     );
 
-    const toolsData = toolsRes.json();
-    const tools = toolsData?.result?.tools || [];
-    const serverInfo = initRes.json()?.result?.serverInfo || {};
+    const parseReply = (res) => {
+      // Streamable HTTP servers may answer as an SSE event
+      const text = res.text();
+      const event = /^data:\s*(\{.*\})\s*$/m.exec(text);
+      try {
+        return JSON.parse(event ? event[1] : text);
+      } catch (_) {
+        throw new Error(`Not an MCP server (HTTP ${res.statusCode})`);
+      }
+    };
+    const tools = parseReply(toolsRes)?.result?.tools;
+    if (!Array.isArray(tools)) throw new Error("Server did not answer tools/list");
+    const serverInfo = parseReply(initRes)?.result?.serverInfo || {};
 
     return {
       verified: true,
@@ -1019,6 +920,11 @@ async function probeExternalMcpServer({ name, endpoint }) {
       }
     });
 
+    child.stdin.on("error", () => {}); // the process may exit before reading
+    child.on("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`MCP server exited (code ${code}) before listing its tools`));
+    });
     child.on("error", (err) => {
       clearTimeout(timer);
       reject(err);
@@ -1106,106 +1012,32 @@ async function generateAiBridgePrompt(prevClip, nextClip, prevProfile, nextProfi
 }
 
 /**
- * Stitches an ordered list of clips into a single playable & downloadable Full Movie H.264 + AAC .MP4 file on disk.
+ * Stitches clips into one H.264 + AAC movie. Each entry is { clip, trimIn, trimOut, transition }.
  */
-async function stitchClipsIntoMovieMp4(movieId, clips) {
-  const filename = `${movieId}.mp4`;
-  const destPath = path.join(RENDERS_DIR, filename);
-
-  if (getFfmpegBinary()) {
-    const clipMp4Paths = [];
-    for (const c of clips) {
-      const clipMp4 = path.join(RENDERS_DIR, `${c.id}.mp4`);
-      const clipJpg1 = path.join(RENDERS_DIR, `${c.id}.jpg`);
-      const clipJpg2 = path.join(RENDERS_DIR, `${c.id}-beat2.jpg`);
-
-      // Ensure each clip is a real H.264 MP4 before concatenating
-      let needsEncode = !fs.existsSync(clipMp4);
-      if (!needsEncode) {
-        try {
-          const stat = fs.statSync(clipMp4);
-          if (stat.size < 25000) needsEncode = true;
-        } catch (_) {
-          needsEncode = true;
-        }
-      }
-
-      if (needsEncode) {
-        if (fs.existsSync(clipJpg1)) {
-          const frames = [clipJpg1];
-          if (fs.existsSync(clipJpg2)) frames.push(clipJpg2);
-          await encodeRealH264Mp4FromFrames({
-            framePaths: frames,
-            destMp4Path: clipMp4,
-            durationSec: Math.min(10, Math.max(4, Number(c.durationSec || 6))),
-            cameraStack: (c.cameras || []).map((cam) => cam.id || cam),
-            lutId: c.lut ? c.lut.id : "kodak-2383",
-            aspectRatio: c.aspectRatio || "2.39:1"
-          });
-        } else {
-          await encodeFallbackH264Mp4({
-            destMp4Path: clipMp4,
-            durationSec: 5,
-            aspectRatio: c.aspectRatio || "2.39:1"
-          });
-        }
-      }
-      if (fs.existsSync(clipMp4)) {
-        clipMp4Paths.push(clipMp4);
-      }
-    }
-
-    if (clipMp4Paths.length > 0) {
-      await stitchRealH264MovieMp4({
-        clipMp4Paths,
-        destMp4Path: destPath,
-        rendersDir: RENDERS_DIR
-      });
-      const totalDurationSec = clips.reduce((s, c) => s + Number(c.durationSec || 30), 0);
-      return {
-        movieId,
-        mp4Url: `/renders/${filename}`,
-        diskPath: destPath,
-        totalDurationSec,
-        totalFrames: totalDurationSec * 24,
-        clipsCount: clips.length,
-        encodedWith: "ffmpeg-h264-aac"
-      };
-    }
+async function stitchClipsIntoMovieMp4(movieId, entries) {
+  const clips = entries.map((e) => ({ ...e, path: path.join(RENDERS_DIR, `${e.clip.id}.mp4`) }));
+  const missing = clips.filter((c) => !fs.existsSync(c.path));
+  if (missing.length) {
+    throw new Error(`These scenes have no rendered video yet: ${missing.map((c) => c.clip.id).join(", ")}`);
   }
-
-  // Fallback if ffmpeg-static is not yet present
-  const entries = clips.map((c) => {
-    const jpgPath = path.join(RENDERS_DIR, `${c.id}.jpg`);
-    const buf = fs.existsSync(jpgPath) ? fs.readFileSync(jpgPath) : MINIMAL_JPEG_FALLBACK;
-    return {
-      jpegBuffer: buf,
-      durationSec: Number(c.durationSec || 30)
-    };
-  });
-
-  const res = createMultiClipMovieMp4(entries, destPath, {
-    width: 1280,
-    height: 720,
-    fps: 12
-  });
-
+  const filename = `${movieId}.mp4`;
+  const res = await stitchRealH264MovieMp4({ clips, destMp4Path: path.join(RENDERS_DIR, filename) });
   return {
     movieId,
     mp4Url: `/renders/${filename}`,
-    diskPath: destPath,
-    totalDurationSec: res.totalDurationSec,
-    totalFrames: res.totalFrames,
+    totalDurationSec: Math.round(res.totalDurationSec * 10) / 10,
     clipsCount: clips.length
   };
 }
 
 module.exports = {
   RENDERS_DIR,
-  MINIMAL_JPEG_FALLBACK,
   callFreeAiLlm,
+  callGradioSpace,
+  dispatchFreeCloudGpu,
+  dispatchLocalComfyUI,
   executeRealGeneration,
-  generateFreeKeylessAiFrameAndMp4,
+  renderAnimaticPreview,
   probeExternalMcpServer,
   recognizeSceneProfile,
   generateAiBridgePrompt,
