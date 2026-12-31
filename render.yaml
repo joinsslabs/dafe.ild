@@ -1,0 +1,22 @@
+# Hosting for REUTEH WORLD (the game in reuteh-world/). Nothing else in this repository is deployed by it.
+services:
+  - type: web
+    name: reuteh-world
+    runtime: node
+    plan: free
+    region: frankfurt
+    branch: claude/pensive-gauss-x8k0e9
+    rootDir: reuteh-world
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: node server/index.js
+    healthCheckPath: /
+    numInstances: 1
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: SECURE_COOKIES
+        value: "1"
+      - key: DATABASE_URL # Neon connection string, asked for when you deploy
+        sync: false

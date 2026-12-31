@@ -24,6 +24,8 @@ A full-screen icon ("Add to Home screen") needs the game to be served over HTTPS
 
 ## Host it
 
+**Free, no computer left on:** Render runs the server and Neon keeps the saves. `render.yaml` at the top of the repository describes it. In Render choose New > Blueprint, pick this repository and paste the Neon connection string as `DATABASE_URL`. The free server sleeps after 15 quiet minutes and takes about a minute to wake.
+
 Any host that runs a long-lived Node process with WebSockets will do. With Docker:
 
 ```bash
