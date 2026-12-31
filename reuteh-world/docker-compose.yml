@@ -1,0 +1,17 @@
+services:
+  game:
+    build: .
+    ports: ["8080:8080"]
+    environment:
+      DATABASE_URL: postgres://reuteh:${POSTGRES_PASSWORD:?copy .env.example to .env first}@db:5432/reuteh
+      TRUST_PROXY: ${TRUST_PROXY:-}
+      SECURE_COOKIES: ${SECURE_COOKIES:-}
+    depends_on: { db: { condition: service_healthy } }
+    restart: unless-stopped
+  db:
+    image: postgres:16
+    environment: { POSTGRES_USER: reuteh, POSTGRES_DB: reuteh, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}" }
+    volumes: ["pg:/var/lib/postgresql/data"]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U reuteh"], interval: 3s, retries: 20 }
+    restart: unless-stopped
+volumes: { pg: {} }
