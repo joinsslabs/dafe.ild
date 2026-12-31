@@ -3,7 +3,7 @@ import * as C from '../shared/constants.js';
 import { B, BLOCKS, SOLID, OPAQUE } from '../shared/blocks.js';
 import { OBJECTS, footprint } from '../shared/objects.js';
 import { ObjectIndex } from '../shared/objindex.js';
-import { CAREERS, VEHICLES, PHRASES, poiMatches } from '../shared/catalog.js';
+import { CAREERS, VEHICLES, PHRASES, RECIPES, itemName, poiMatches } from '../shared/catalog.js';
 import { cityContents, CELL, walkRoute } from '../shared/worldgen.js';
 import { placeOnRoute, NPC_SPEED } from '../shared/npc.js';
 import { moveBody, hits, raycast, rayBox } from '../shared/physics.js';
@@ -236,7 +236,7 @@ export class Game {
     if (['cook', 'perfume', 'wardrobe', 'jobs'].includes(D.use)) return this.ui.station(D.use, o);
     this.net.send({ t: D.use === 'shop' ? 'shop' : 'use', oid: o.id }); if (D.use === 'shower') sfx('splash');
   }
-  work(s) { if (s.have) return this.net.send({ t: 'work', done: true }); if (this.working) return; this.net.send({ t: 'work' }); this.working = { until: this.t + s.secs, len: s.secs, at: [...this.pos] }; this.emote = { a: ANIM.work, until: this.t + s.secs }; }
+  work(s) { if (s.have && !(this.state.items[s.have] > 0)) return this.ui.toast(`You need ${itemName(s.have).toLowerCase()} first. ${Object.values(RECIPES).some(r => r.out === s.have) ? 'Make some at a cooker!' : 'Look in the shops!'}`); if (s.have) return this.net.send({ t: 'work', done: true }); if (this.working) return; this.net.send({ t: 'work' }); this.working = { until: this.t + s.secs, len: s.secs, at: [...this.pos] }; this.emote = { a: ANIM.work, until: this.t + s.secs }; }
   exitVehicle() { this.net.send({ t: 'exit' }); this.#leaveSeat(); sfx('door'); }
   target() { const M = this.state?.mission; if (M) { const s = CAREERS[M.career].missions[M.i].steps[M.step]; return s.build ? null : this.poi[M.targets[M.n]]; } return this.waypoint ? this.poi[this.waypoint] : null; }
 

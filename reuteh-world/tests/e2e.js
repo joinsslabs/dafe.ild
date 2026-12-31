@@ -1,5 +1,5 @@
 // Two tablets, touch only, against a real server. Needs Playwright (not a dependency): npm run build && npm run test:e2e
-// SHOTS=dir saves screenshots.
+// SHOTS=dir saves screenshots. PART=build or PART=drive runs one half, so the two can run side by side.
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -39,7 +39,7 @@ class Tablet {
   async zoom(place) { await this.tap('Open map'); await this.p.locator('.map').getByRole('button', { name: place, exact: true }).first().dispatchEvent('click'); await this.tap('Zoom there'); await wait(1500); await this.until(() => __game.loaded !== false); }
   shot(n) { return process.env.SHOTS && this.p.screenshot({ path: path.join(process.env.SHOTS, n + '.png') }); }
 }
-let failed = 0; const step = async (name, f) => { const t = Date.now(); try { await f(); console.log(`ok   ${name} (${((Date.now() - t) / 1000).toFixed(1)}s)`); } catch (e) { failed++; console.log(`FAIL ${name}\n     ${e.stack.split('\n').slice(0, 6).join('\n     ')}`); await A.shot('fail-a'); await B.shot('fail-b'); } };
+let failed = 0; const step = async (name, f, part) => { if (part && process.env.PART && process.env.PART !== part) return; const t = Date.now(); try { await f(); console.log(`ok   ${name} (${((Date.now() - t) / 1000).toFixed(1)}s)`); } catch (e) { failed++; console.log(`FAIL ${name}\n     ${e.stack.split('\n').slice(0, 6).join('\n     ')}`); await A.shot('fail-a'); await B.shot('fail-b'); } };
 const A = new Tablet('Zuri'), B = new Tablet('Kofi'); await Promise.all([A.open(), B.open()]);
 let invite, house, block;
 
@@ -67,16 +67,16 @@ await step('tapping puts a block down and the friend sees it', async () => {
   block = await A.g(() => { const e = __game.build.undo.at(-1); if (!e) return; const [x, y, z, now, was] = e.ops; return [x, y, z, was, now]; }); // undo keeps the reverse
   assert(block?.length >= 5, 'nothing placed: ' + JSON.stringify(await A.g(() => __game.build.undo)));
   await B.until(([x, y, z, , n]) => __game.chunks.get(x, y, z) === n, block);
-});
+}, 'build');
 await step('undo takes it away for both', async () => {
   await A.tap('Undo'); await B.until(([x, y, z, p]) => __game.chunks.get(x, y, z) === p, block);
   await A.tap('Redo'); await B.until(([x, y, z, , n]) => __game.chunks.get(x, y, z) === n, block);
-});
+}, 'build');
 await step('a whole house from the house maker', async () => {
   const n = await B.g(() => __game.objects.byId.size); await A.tap('House'); await A.shot('houses'); await A.tap('Ready-made'); await A.p.getByText('Cosy cottage', { exact: true }).tap(); await wait(600); await A.shot('ghost'); await A.tap('Place it');
   await B.until((n) => __game.objects.byId.size > n + 4, n); await wait(800); await A.shot('house'); await B.shot('house-friend');
   house = await A.g(() => { const o = [...__game.objects.byId.values()].filter(o => o.type === 'stove').sort((a, b) => Math.hypot(a.x - __game.pos[0], a.z - __game.pos[2]) - Math.hypot(b.x - __game.pos[0], b.z - __game.pos[2]))[0]; return o && { ...o }; });
-});
+}, 'build');
 await step('put down a cooker and cook pancakes', async () => {
   await A.g(() => { __game.yaw = Math.PI; __game.pitch = -.6; }); await A.tap('Furniture'); await A.tap('Kitchen'); await A.p.getByText('Cooker', { exact: true }).tap(); await wait(500); await A.tap('Place it'); await wait(800); await A.tap('Done');
   const o = await A.g(() => { const g = __game, o = [...g.objects.byId.values()].filter(o => o.type === 'stove').sort((a, b) => Math.hypot(a.x - g.pos[0], a.z - g.pos[2]) - Math.hypot(b.x - g.pos[0], b.z - g.pos[2]))[0]; return o && [o.x, o.y, o.z]; }); assert(o);
@@ -84,27 +84,27 @@ await step('put down a cooker and cook pancakes', async () => {
   for (let i = 0; i < 6 && !(await A.p.getByRole('button', { name: 'Cook', exact: true }).count()); i++) { await A.g((o) => { const g = __game; g.yaw = Math.atan2(o[0] + .5 - g.pos[0], o[2] + .5 - g.pos[2]); }, o); await A.drag(120, 480, 120, 440, 450); await wait(300); }
   await A.tap('Cook'); await A.p.locator('.item', { hasText: 'Pancakes' }).getByRole('button', { name: 'Cook', exact: true }).tap();
   await A.tap('Whisk the batter'); await A.tap('Pour into the pan'); await A.p.getByRole('button', { name: 'Now!' }).waitFor(); await wait(3000); await A.shot('cook'); await A.tap('Now!'); await A.until(() => __game.state.items.pancakes > 0); await wait(400); await A.shot('cooked'); await A.g(() => __ui.close());
-});
-await step('friends say hello with a phrase', async () => { await B.tap('Friends and phrases'); await B.shot('friends'); await B.p.locator('.panel .grid .cell').first().tap(); await A.until(() => /Hello|Hi/i.test(document.body.innerText) || [...__game.players.values()].some(p => p.say || p.bubble)); });
+}, 'build');
+await step('friends say hello with a phrase', async () => { await B.tap('Friends and phrases'); await B.shot('friends'); await B.p.locator('.panel .grid .cell').first().tap(); await A.until(() => /Hello|Hi/i.test(document.body.innerText) || [...__game.players.values()].some(p => p.say || p.bubble)); }, 'drive');
 await step('get in a car, drive it, friend sees it move, get out', async () => {
-  await B.zoom('Founders Plaza'); const v = await B.g(() => { const g = __game; return [...g.vehicles.values()].filter(v => v.type !== 'bicycle' && !v.owner).map(v => ({ id: v.id, pos: [...v.pos], d: Math.hypot(v.pos[0] - g.pos[0], v.pos[2] - g.pos[2]) })).sort((a, b) => a.d - b.d)[0]; }); assert(v, 'no car near');
+  await B.zoom('Founders Plaza'); const v = await B.g(() => { const g = __game; return [...g.vehicles.values()].filter(v => !/^(bicycle|bike|motorbike|scooter)$/.test(v.type) && !v.owner).map(v => ({ id: v.id, pos: [...v.pos], d: Math.hypot(v.pos[0] - g.pos[0], v.pos[2] - g.pos[2]) })).sort((a, b) => a.d - b.d)[0]; }); assert(v, 'no car near');
   // walk there with the stick, steering by turning the camera
-  for (let i = 0; i < 25; i++) { const d = await B.g((v) => { const g = __game; g.yaw = Math.atan2(v.pos[0] - g.pos[0], v.pos[2] - g.pos[2]); return Math.hypot(v.pos[0] - g.pos[0], v.pos[2] - g.pos[2]); }, v); if (d < 3.5) break; await B.drag(120, 480, 120, 415, Math.min(1500, d * 90)); if (i % 4 === 3) await B.tap('Jump').catch(() => {}); }
+  for (let i = 0; i < 40; i++) { const d = await B.g((v) => { const g = __game; g.yaw = Math.atan2(v.pos[0] - g.pos[0], v.pos[2] - g.pos[2]); return Math.hypot(v.pos[0] - g.pos[0], v.pos[2] - g.pos[2]); }, v); if (d < 3.5) break; await B.drag(120, 480, 120, 415, Math.min(1500, d * 90)); if (i % 4 === 3) await B.tap('Jump').catch(() => {}); }
   await B.shot('car'); await B.p.getByRole('button', { name: /^Drive / }).first().tap(); await B.until(() => __game.drive); await A.zoom('Founders Plaza');
   const id = await B.g(() => __game.drive.v.id), p0 = await A.g((i) => [...__game.vehicles.get(i).pos], id); await B.drag(120, 480, 120, 415, 2500); await B.shot('drive'); await wait(600);
   const p1 = await A.g((i) => [...__game.vehicles.get(i).pos], id), pb = await B.g(() => [...__game.drive.v.pos]); assert(Math.hypot(p1[0] - p0[0], p1[2] - p0[2]) > 3, `friend saw no movement ${p0} ${p1}`); assert(Math.hypot(p1[0] - pb[0], p1[2] - pb[2]) < 6, 'positions disagree');
   await B.tap(/^Get o/); await B.until(() => !__game.drive);
-});
+}, 'drive');
 await step('the server restarts mid-game: both come back by themselves, nothing lost', async () => {
-  const plot = () => A.g(([x, , z]) => { let h = 7; for (let i = x - 14; i < x + 14; i++) for (let k = z - 14; k < z + 14; k++) for (let y = 20; y < 50; y++) h = (h * 31 + __game.chunks.get(i, y, k)) | 0; return [h, __game.objects.near(x - 14, z - 14, x + 14, z + 14).length]; }, block);
+  const plot = () => A.g(([x, , z]) => { let h = 7; for (let i = x - 14; i < x + 14; i++) for (let k = z - 14; k < z + 14; k++) for (let y = 20; y < 50; y++) h = (h * 31 + __game.chunks.get(i, y, k)) | 0; return [h, [...__game.objects.near(x - 14, z - 14, x + 14, z + 14)].length]; }, block);
   await A.zoom('Free Building Plot'); await wait(1500); const before = await plot(); assert(before[1] > 4);
   await S.stop(); await wait(500); S = await startServer({ port, db: { dir }, quiet: true });
   for (const t of [A, B]) await t.until(() => __game.net?.ws.readyState === 1 && __game.players.size === 1, null, 30000);
   await wait(2500); assert.deepEqual(await plot(), before); assert(await A.g((id) => __game.objects.byId.has(id), house.id), 'house lost');
-});
+}, 'build');
 await step('close the tab, open it again, still signed in, house still there', async () => {
   await A.p.reload(); await A.tap('Play'); await A.p.locator('.item .go').first().tap(); await A.ready(); await A.zoom('Free Building Plot'); await A.until((id) => __game.objects.byId.has(id), house.id); assert(await A.g(() => __game.state.items.pancakes > 0)); await A.shot('return');
-});
+}, 'build');
 await browser.close(); await S.stop(); fs.rmSync(dir, { recursive: true, force: true });
 if (errors.length) { failed++; console.log('Browser errors:\n' + [...new Set(errors)].join('\n')); }
 console.log(`${failed ? failed + ' FAILED' : 'all passed'} in ${((Date.now() - t0) / 1000).toFixed(0)}s`); process.exit(failed ? 1 : 0);

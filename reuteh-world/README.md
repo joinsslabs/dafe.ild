@@ -74,6 +74,6 @@ npm test
 npm run loadtest -- 16 20
 ```
 
-`npm run test:e2e` (after `npm run build`) plays the game on two simulated tablets by touch. It needs Playwright, which is not a dependency. Set `TEST_DATABASE_URL` to run the server tests on PostgreSQL.
+`npm run test:e2e` (after `npm run build`) plays the game on two simulated tablets by touch. It needs Playwright, which is not a dependency; `PART=build` and `PART=drive` run its two halves side by side. Set `TEST_DATABASE_URL` to run the server tests on PostgreSQL.
 
 How it works inside, what is and isn't built, and licences: [docs/architecture.md](docs/architecture.md).
