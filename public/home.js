@@ -216,6 +216,7 @@ function remix(clip) {
   setMode("scene");
   $("prompt").value = clip.prompt;
   $("dialogue").value = clip.dialogueText || "";
+  if (clip.dialogueText) panel("voiceToggle", "voiceRow", true);
   $("voice").value = clip.voiceId || "";
   camera = clip.cameraStack?.[0]?.id || camera;
   for (const [id, value] of [["model", clip.modelId], ["character", clip.soul?.id || ""], ["look", clip.lut?.id], ["aspect", clip.aspectRatio], ["quality", clip.renderQuality]]) {
@@ -289,13 +290,21 @@ function view(name) {
   document.querySelectorAll("[data-view]").forEach((b) => b.classList.toggle("on", b.dataset.view === name));
 }
 
+/** Opens or closes one of the prompt box's optional rows. */
+function panel(button, row, open = $(row).hidden) {
+  $(row).hidden = !open;
+  $(button).setAttribute("aria-expanded", String(open));
+  $(button).classList.toggle("on", open);
+}
+
 function setMode(next) {
   mode = next;
   document.querySelectorAll("[data-mode]").forEach((b) => b.classList.toggle("on", b.dataset.mode === next));
   $("prompt").placeholder = next === "scene" ? "What do you want to see?" : "Paste a short story. Each sentence becomes a scene (up to 8).";
   $("prompt").rows = next === "scene" ? 2 : 5;
   $("createBtn").textContent = next === "scene" ? "Create" : "Plan scenes";
-  document.querySelector(".voice-row").hidden = next !== "scene";
+  $("voiceToggle").hidden = next !== "scene";
+  if (next !== "scene") panel("voiceToggle", "voiceRow", false);
   $("sceneCards").hidden = true;
 }
 
@@ -310,6 +319,8 @@ function wire() {
   document.querySelectorAll("[data-view]").forEach((b) => (b.onclick = () => view(b.dataset.view)));
   document.querySelectorAll("[data-mode]").forEach((b) => (b.onclick = () => setMode(b.dataset.mode)));
   $("model").onchange = updateCost;
+  $("voiceToggle").onclick = () => panel("voiceToggle", "voiceRow");
+  $("moreToggle").onclick = () => panel("moreToggle", "more");
   for (const id of ["photo", "endPhoto", "soulPhoto"]) $(id).onchange = (e) => e.target.parentElement.classList.toggle("on", e.target.files.length > 0);
   // A photo of a person needs their permission
   $("soulPhoto").addEventListener("change", (e) => {

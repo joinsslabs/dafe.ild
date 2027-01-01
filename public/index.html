@@ -36,22 +36,24 @@
 
       <form class="prompt" id="createForm">
         <textarea id="prompt" rows="2" placeholder="What do you want to see?" aria-label="Scene description"></textarea>
-        <div class="chips">
-          <label class="pill file">＋ Photo<input type="file" id="photo" accept="image/png,image/jpeg,image/webp"></label>
-          <label class="pill file">＋ End frame<input type="file" id="endPhoto" accept="image/png,image/jpeg,image/webp"></label>
+        <div class="chips" id="more" hidden>
           <select class="pill" id="aspect" aria-label="Shape"><option value="16:9">16:9</option><option value="9:16">9:16</option><option value="1:1">1:1</option><option value="2.39:1">2.39:1</option></select>
           <select class="pill" id="duration" aria-label="Length"><option value="5">5s</option><option value="8" selected>8s</option><option value="10">10s</option><option value="30">30s</option><option value="60">1 min</option></select>
           <select class="pill" id="character" aria-label="Character"></select>
           <select class="pill" id="look" aria-label="Colour look"></select>
           <select class="pill" id="model" aria-label="Video model"></select>
           <select class="pill" id="quality" aria-label="Quality"><option value="draft">720p</option><option value="master">1080p</option></select>
+          <label class="pill file">＋ End frame<input type="file" id="endPhoto" accept="image/png,image/jpeg,image/webp"></label>
         </div>
-        <div class="voice-row">
+        <div class="voice-row" id="voiceRow" hidden>
           <input id="dialogue" maxlength="500" placeholder="A line to be spoken (optional)" aria-label="Spoken line">
           <select class="pill" id="voice" aria-label="Voice"><option value="">Auto voice</option><option value="female">Woman</option><option value="male">Man</option><option value="female-british">Woman (British)</option><option value="male-british">Man (British)</option></select>
           <button type="button" class="pill" id="hear">Hear it</button>
         </div>
         <div class="go-row">
+          <label class="pill file">＋ Photo<input type="file" id="photo" accept="image/png,image/jpeg,image/webp"></label>
+          <button type="button" class="pill" id="voiceToggle" aria-expanded="false" aria-controls="voiceRow">Voice</button>
+          <button type="button" class="pill" id="moreToggle" aria-expanded="false" aria-controls="more">Settings</button>
           <span class="cost" id="cost"></span>
           <button class="primary" id="createBtn">Create</button>
         </div>
