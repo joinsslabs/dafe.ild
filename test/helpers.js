@@ -9,7 +9,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "dafeild-test-"));
 process.env.DAFEILD_DATA_DIR = path.join(root, "data");
 process.env.DAFEILD_RENDERS_DIR = path.join(root, "renders");
 process.env.DAFEILD_OFFLINE = "1";
-for (const k of ["GEMINI_API_KEY", "OPENAI_API_KEY", "RUNWAY_API_KEY", "FAL_KEY", "REPLICATE_API_TOKEN", "HF_TOKEN", "COMFYUI_URL", "STRIPE_SECRET_KEY"]) delete process.env[k];
+for (const k of ["GEMINI_API_KEY", "OPENAI_API_KEY", "RUNWAY_API_KEY", "FAL_KEY", "REPLICATE_API_TOKEN", "HF_TOKEN", "COMFYUI_URL", "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "DAFEILD_ACCOUNTS", "DAFEILD_SIGNUP"]) delete process.env[k];
 process.on("exit", () => fs.rmSync(root, { recursive: true, force: true }));
 
 const { getFfmpegBinary } = require("../ffmpeg-engine");

@@ -2440,3 +2440,18 @@ html, body {
   color: #fda4af;
   border-color: rgba(244, 63, 94, 0.45);
 }
+
+/* Sign-in screen and account dialog */
+.auth-screen { position: fixed; inset: 0; z-index: 10000; display: grid; place-items: center; background: var(--bg-base); padding: 16px; }
+.auth-card { display: flex; flex-direction: column; gap: 12px; width: min(360px, 100%); padding: 28px; background: var(--bg-surface); border: 1px solid var(--accent-gold-border); border-radius: 16px; color: #fff; }
+dialog.auth-card { margin: auto; }
+dialog.auth-card:not([open]) { display: none; }
+dialog.auth-card::backdrop { background: rgba(0, 0, 0, 0.7); }
+.auth-card img { align-self: center; }
+.auth-card h1 { text-align: center; font-family: Cinzel, serif; }
+.auth-card label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.auth-card input { padding: 10px; border-radius: 8px; border: 1px solid var(--border-subtle); background: var(--bg-elevated); color: #fff; }
+.auth-card button { padding: 10px; border-radius: 8px; border: 1px solid var(--border-subtle); background: var(--bg-elevated); color: #fff; cursor: pointer; }
+.auth-card .auth-submit { background: var(--accent-gold); color: #0a0d13; font-weight: 700; }
+.auth-error { color: #fca5a5; font-size: 13px; min-height: 1em; }
+.auth-token { font: 12px "JetBrains Mono", monospace; word-break: break-all; }

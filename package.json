@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "mcp": "node mcp-server.js",
-    "test": "node --test test/engine.test.js test/server.test.js"
+    "test": "node --test test/engine.test.js test/server.test.js test/accounts.test.js"
   },
   "keywords": [
     "ai-video",

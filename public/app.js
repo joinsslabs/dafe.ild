@@ -235,6 +235,7 @@ function ensureClipMediaLoaded(clip) {
 
 // ==================== INITIALIZATION ====================
 async function initStudio() {
+  if (!(await window.dafeildAuth)) return; // signed out: the sign-in screen is up
   try {
     const res = await fetch("/api/catalog");
     const data = await res.json();
@@ -3307,9 +3308,10 @@ function initPricingPlansModal() {
 
   const query = new URLSearchParams(window.location.search);
   const returned = query.get("checkout");
-  const sessionId = query.get("session_id") || localStorage.getItem("dafeild_checkout_session");
+  const sessionId = query.get("session_id") || (window.dafeildPlan ? null : localStorage.getItem("dafeild_checkout_session"));
   if (returned) window.history.replaceState(null, "", window.location.pathname);
   if (returned === "cancel") showToast("Checkout cancelled. You have not been charged.");
+  window.dafeildAuth.then(() => window.dafeildPlan && setPlan(window.dafeildPlan));
   if (sessionId) {
     confirmPlan(sessionId)
       .then((paid) => {

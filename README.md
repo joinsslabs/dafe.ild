@@ -38,6 +38,20 @@ Add keys in the app under **Cloud GPU & Keys** (kept in your browser), or as env
 
 **There is no login.** The server only accepts connections from your own computer. If you set `HOST` to share it, put it behind something that handles authentication.
 
+## Accounts
+
+Accounts turn on by themselves when `HOST` lets other machines connect, or with `DAFEILD_ACCOUNTS=1`.
+`DAFEILD_ACCOUNTS=0` turns them off; do that only on a network you trust.
+
+- Each user has a private library and renders under `data/users/`. Your single-user library is not moved into any account.
+- Free accounts never use the server's paid provider keys. They bring their own or use the free options. Pro and Studio accounts use the server's keys, with no credit or usage limit.
+- `DAFEILD_SIGNUP=closed` stops new sign-ups. Create your own account first.
+- MCP agents sign in with a token from the account menu (`Authorization: Bearer ...`).
+- Adding external MCP servers and per-user ComfyUI addresses is disabled.
+- For billing, point a Stripe webhook at `/api/billing/webhook` (events `checkout.session.completed`, `customer.subscription.updated`, `customer.subscription.deleted`) and set `STRIPE_WEBHOOK_SECRET`. Without it, cancellations don't downgrade anyone.
+- Put HTTPS in front of it and set `PUBLIC_URL` to the `https://` address.
+- Not included: password reset and email verification, which need an email service.
+
 ## Features
 
 - **Script to movie**: splits a script into up to 8 scenes, renders each and stitches them.

@@ -21,7 +21,7 @@ const {
   AUDIO_SOUNDSCAPES
 } = require("./catalog");
 const { probeMedia, spliceSegmentMp4, extractThumbnail } = require("./ffmpeg-engine");
-const { STATE_FILE, RENDERS_DIR } = require("./paths");
+const { stateFile, rendersDir } = require("./paths");
 const {
   callFreeAiLlm,
   executeRealGeneration,
@@ -304,8 +304,8 @@ function autoAlignScenesToScript(state, originalStoryOverride = null, options = 
 
 function loadState() {
   try {
-    if (fs.existsSync(STATE_FILE)) {
-      return JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    if (fs.existsSync(stateFile())) {
+      return JSON.parse(fs.readFileSync(stateFile(), "utf8"));
     }
   } catch (_) {}
   return {
@@ -329,10 +329,10 @@ function loadState() {
 }
 
 function saveState(state) {
-  fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
-  const tmp = `${STATE_FILE}.${process.pid}.tmp`;
+  fs.mkdirSync(path.dirname(stateFile()), { recursive: true });
+  const tmp = `${stateFile()}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
-  fs.renameSync(tmp, STATE_FILE);
+  fs.renameSync(tmp, stateFile());
 }
 
 /**
@@ -1080,7 +1080,7 @@ async function performSurgicalSceneRetake({
   if (!target) throw new Error(`Clip '${clipId}' not found.`);
   if (!String(retakeInstruction).trim()) throw new Error("Please describe what the retake should change.");
 
-  const basePath = path.join(RENDERS_DIR, `${target.id}.mp4`);
+  const basePath = path.join(rendersDir(), `${target.id}.mp4`);
   const total = (await probeMedia(basePath)).durationSec;
   const start = Math.max(0, Number(startSec) || 0);
   const end = Math.min(total, Number(endSec) || total);
@@ -1110,11 +1110,11 @@ async function performSurgicalSceneRetake({
   const previousFile = `${target.id}-take${take}.mp4`;
   const gen = await executeRealGeneration(segmentId, compileDirectorPrompt(args), args, buildComfyWorkflowJson);
 
-  const segmentPath = path.join(RENDERS_DIR, `${segmentId}.mp4`);
-  fs.copyFileSync(basePath, path.join(RENDERS_DIR, previousFile));
+  const segmentPath = path.join(rendersDir(), `${segmentId}.mp4`);
+  fs.copyFileSync(basePath, path.join(rendersDir(), previousFile));
   await spliceSegmentMp4({ baseMp4Path: basePath, segmentMp4Path: segmentPath, startSec: start, endSec: end, destMp4Path: basePath });
-  if (start < 0.25) await extractThumbnail(basePath, path.join(RENDERS_DIR, `${target.id}.jpg`));
-  for (const ext of ["mp4", "jpg"]) fs.rmSync(path.join(RENDERS_DIR, `${segmentId}.${ext}`), { force: true });
+  if (start < 0.25) await extractThumbnail(basePath, path.join(rendersDir(), `${target.id}.jpg`));
+  for (const ext of ["mp4", "jpg"]) fs.rmSync(path.join(rendersDir(), `${segmentId}.${ext}`), { force: true });
 
   const { state, result: patchedClip } = updateState((fresh) => {
     const clip = fresh.generations.find((g) => g.id === clipId);

@@ -35,7 +35,8 @@ const {
 } = require("./mcp-server");
 const { renderAnimaticPreview, probeExternalMcpServer } = require("./ai-engine");
 const { cropToVerticalMp4, buildTrailerMp4, getFfmpegBinary } = require("./ffmpeg-engine");
-const { RENDERS_DIR } = require("./paths");
+const { RENDERS_DIR, rendersDir, currentUser, runAs } = require("./paths");
+const accounts = require("./accounts");
 const https = require("https");
 
 const PORT = process.env.PORT || 3456;
@@ -46,6 +47,8 @@ const LOOPBACK = /^(localhost|127(\.\d+){3}|\[?::1\]?)$/i;
 const IS_LOCAL_ONLY = LOOPBACK.test(HOST);
 const hostnameOf = (hostHeader = "") => hostHeader.replace(/:\d+$/, "");
 const PUBLIC_DIR = path.join(__dirname, "public");
+// Accounts are required as soon as other machines can reach the studio (DAFEILD_ACCOUNTS=1/0 overrides)
+const ACCOUNTS = process.env.DAFEILD_ACCOUNTS === "1" || (!IS_LOCAL_ONLY && process.env.DAFEILD_ACCOUNTS !== "0");
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -252,18 +255,19 @@ function ensureInitialDemoClips() {
   return state;
 }
 
-let hydration = null;
+const hydrations = new Map(); // one per library
 /** Renders a local preview for any library clip whose video file is missing (demo clips on first run). */
 function hydrateMissingClips() {
-  hydration ||= renderMissingClips().finally(() => (hydration = null));
-  return hydration;
+  const key = rendersDir();
+  if (!hydrations.has(key)) hydrations.set(key, renderMissingClips().finally(() => hydrations.delete(key)));
+  return hydrations.get(key);
 }
 
 async function renderMissingClips() {
   if (!getFfmpegBinary()) return;
   for (const { id } of loadState().generations) {
     const clip = loadState().generations.find((g) => g.id === id);
-    if (!clip || fs.existsSync(path.join(RENDERS_DIR, `${id}.mp4`))) continue;
+    if (!clip || fs.existsSync(path.join(rendersDir(), `${id}.mp4`))) continue;
     const args = {
       prompt: clip.prompt,
       modelId: clip.modelId,
@@ -306,7 +310,7 @@ function rejectForeignRequest(req) {
 /** Resolves a /renders/... URL to its file, or null. */
 function renderFile(url) {
   const name = path.basename(String(url || "").split("?")[0]);
-  const file = path.join(RENDERS_DIR, name);
+  const file = path.join(rendersDir(), name);
   return name && fs.existsSync(file) ? file : null;
 }
 
@@ -341,12 +345,32 @@ function stripeRequest(method, apiPath, form = "") {
   });
 }
 
-const server = http.createServer(async (req, res) => {
+const server = http.createServer(handleRequest);
+
+async function handleRequest(req, res) {
   try {
     const refusal = rejectForeignRequest(req);
     if (refusal) return sendJson(res, 403, { error: refusal });
     const parsedUrl = new URL(req.url, "http://localhost");
     const pathname = parsedUrl.pathname;
+
+    if (!ACCOUNTS && pathname === "/api/auth/me") return sendJson(res, 200, { accounts: false });
+    if (ACCOUNTS) {
+      if (pathname === "/api/billing/webhook" && req.method === "POST") return await handleStripeWebhook(req, res);
+      if (pathname.startsWith("/api/auth/")) return await handleAuth(req, res, pathname);
+      // Older single-user renders must not be reachable through any spelling of a public path
+      const asFile = path.join(PUBLIC_DIR, decodeURIComponent(pathname)).toLowerCase();
+      const isPrivate = asFile.startsWith(path.join(PUBLIC_DIR, "renders").toLowerCase()) || pathname.startsWith("/api/");
+      if (isPrivate && !currentUser()) {
+        const user = accounts.authenticate(req);
+        if (!user) return sendJson(res, 401, { error: "Please sign in." });
+        return await runAs(user, () => {
+          ensureInitialDemoClips();
+          hydrateMissingClips().catch((err) => console.error("Preview rendering stopped:", err.message));
+          return handleRequest(req, res);
+        });
+      }
+    }
 
     // 1. Studio Full Catalog & State
     if (pathname === "/api/catalog" && req.method === "GET") {
@@ -371,7 +395,7 @@ const server = http.createServer(async (req, res) => {
         movies: state.movies || [],
         mcpTools: MCP_TOOLS,
         connectedMcpServers: state.connectedMcpServers || [],
-        mcpServerConfigPath: path.join(__dirname, "mcp-server.js")
+        mcpServerConfigPath: currentUser() ? null : path.join(__dirname, "mcp-server.js")
       });
     }
 
@@ -412,7 +436,7 @@ const server = http.createServer(async (req, res) => {
       const cleanB64 = videoBase64.replace(/^data:video\/[a-zA-Z0-9+-]+(;codecs=[^;]+)?;base64,/, "");
       const ext = isMp4 ? "mp4" : "webm";
       const filename = `${clipId}.${ext}`;
-      const destPath = path.join(RENDERS_DIR, filename);
+      const destPath = path.join(rendersDir(), filename);
       fs.writeFileSync(destPath, Buffer.from(cleanB64, "base64"));
 
       const state = loadState();
@@ -460,9 +484,9 @@ const server = http.createServer(async (req, res) => {
       state.timeline = state.timeline.filter((t) => t.clipId !== clipId);
 
       // Remove the scene's files, including keyframes, crops and earlier takes
-      for (const file of fs.readdirSync(RENDERS_DIR)) {
+      for (const file of fs.readdirSync(rendersDir())) {
         if (file.startsWith(`${clipId}.`) || file.startsWith(`${clipId}-`)) {
-          try { fs.unlinkSync(path.join(RENDERS_DIR, file)); } catch (_) {}
+          try { fs.unlinkSync(path.join(rendersDir(), file)); } catch (_) {}
         }
       }
 
@@ -556,7 +580,7 @@ const server = http.createServer(async (req, res) => {
         capabilities: ["text-to-video", "image-to-video", "camera-control", "soul-id", "long-form-5m"],
         qualityScore: 9.6,
         hfRepo: (body.hfRepo || "Lightricks/LTX-Video").trim(),
-        falEndpoint: (body.falEndpoint || "https://fal.run/fal-ai/wan-t2v").trim(),
+        falEndpoint: (!currentUser() || /^https:\/\/(queue\.)?fal\.run\//.test(body.falEndpoint) ? body.falEndpoint || "https://fal.run/fal-ai/wan-t2v" : "https://fal.run/fal-ai/wan-t2v").trim(),
         description: (body.description || `Custom imported model (${rawName}) routed through Dafeild's 24fps H.264 + AAC .MP4 cinema engine.`).trim()
       };
 
@@ -662,7 +686,13 @@ const server = http.createServer(async (req, res) => {
         "line_items[0][quantity]": "1",
         success_url: `${origin}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${origin}/?checkout=cancel`,
-        "metadata[planId]": planId
+        "metadata[planId]": planId,
+        "subscription_data[metadata][planId]": planId,
+        ...(currentUser() && {
+          "metadata[userId]": currentUser().id,
+          client_reference_id: currentUser().id,
+          customer_email: currentUser().email
+        })
       }).toString();
 
       const stripeRes = await stripeRequest("POST", "checkout/sessions", form);
@@ -679,7 +709,13 @@ const server = http.createServer(async (req, res) => {
       if (!/^cs_\w+$/.test(id)) return sendJson(res, 400, { ok: false, error: "Invalid checkout session" });
       if (!process.env.STRIPE_SECRET_KEY) return sendJson(res, 501, { ok: false, error: "Payments not configured." });
       const session = await stripeRequest("GET", `checkout/sessions/${id}`);
-      const paid = session.status === 200 && session.json.status === "complete" && session.json.payment_status !== "unpaid";
+      let paid = session.status === 200 && session.json.status === "complete" && session.json.payment_status !== "unpaid";
+      if (paid && currentUser()) {
+        // Someone else's checkout id must not upgrade this account, nor an old one revive a cancelled plan
+        paid = session.json.metadata?.userId === currentUser().id;
+        const fresh = Date.now() / 1000 - session.json.created < 86400;
+        if (paid && fresh) accounts.setPlan((u) => u.id === currentUser().id, session.json.metadata.planId || "pro", { stripeSubscriptionId: session.json.subscription });
+      }
       return sendJson(res, 200, { ok: paid, plan: paid ? session.json.metadata?.planId || "pro" : "free" });
     }
 
@@ -691,7 +727,7 @@ const server = http.createServer(async (req, res) => {
       const srcPath = clip && renderFile(clip.mp4Url);
       if (!srcPath) return sendJson(res, 404, { error: "Clip has no MP4" });
       const outName = `${clip.id}-9x16.mp4`;
-      await cropToVerticalMp4({ srcMp4Path: srcPath, destMp4Path: path.join(RENDERS_DIR, outName) });
+      await cropToVerticalMp4({ srcMp4Path: srcPath, destMp4Path: path.join(rendersDir(), outName) });
       return sendJson(res, 200, { ok: true, mp4Url: `/renders/${outName}` });
     }
 
@@ -706,7 +742,7 @@ const server = http.createServer(async (req, res) => {
         .filter(Boolean);
       if (!paths.length) return sendJson(res, 400, { error: "Create a scene first; there is nothing to cut a trailer from." });
       const outName = `trailer-${Date.now()}.mp4`;
-      const r = await buildTrailerMp4({ clipMp4Paths: paths, destMp4Path: path.join(RENDERS_DIR, outName), totalSec: 15 });
+      const r = await buildTrailerMp4({ clipMp4Paths: paths, destMp4Path: path.join(rendersDir(), outName), totalSec: 15 });
       return sendJson(res, 200, { ok: true, mp4Url: `/renders/${outName}`, clipsUsed: r.clipsUsed });
     }
 
@@ -727,6 +763,9 @@ const server = http.createServer(async (req, res) => {
       body.endpoint = String(body.endpoint || "").trim();
       if (!body.endpoint) return sendJson(res, 400, { error: "Please provide the server's URL or command." });
       const isHttp = /^https?:\/\//i.test(body.endpoint);
+      if (currentUser()) {
+        return sendJson(res, 403, { error: "External MCP servers can't be added on a studio with accounts." });
+      }
       if (!isHttp && !IS_LOCAL_ONLY) {
         return sendJson(res, 403, { error: "Command-based MCP servers can only be added when the studio runs on this computer only." });
       }
@@ -765,7 +804,7 @@ const server = http.createServer(async (req, res) => {
     // 7. Static File Serving (with HTTP 206 Range Support for native HTML5 <video> MP4 playback)
     const decoded = decodeURIComponent(pathname);
     const inRenders = decoded.startsWith("/renders/");
-    const root = inRenders ? RENDERS_DIR : PUBLIC_DIR;
+    const root = inRenders ? rendersDir() : PUBLIC_DIR;
     const filePath = path.join(root, inRenders ? decoded.slice("/renders/".length) : decoded === "/" ? "index.html" : decoded);
     if (!filePath.startsWith(root + path.sep)) {
       res.writeHead(403);
@@ -820,7 +859,56 @@ const server = http.createServer(async (req, res) => {
     if (status === 500) console.error(`${req.method} ${req.url}:`, err.message);
     sendJson(res, status, { error: err.message || "Internal server error" });
   }
-});
+}
+
+async function handleAuth(req, res, pathname) {
+  const signedIn = (result) => {
+    res.setHeader("Set-Cookie", accounts.sessionCookie(req, result.token));
+    return sendJson(res, 200, { user: result.user });
+  };
+  if (pathname === "/api/auth/me" && req.method === "GET") {
+    return sendJson(res, 200, { accounts: true, user: accounts.authenticate(req), signupOpen: process.env.DAFEILD_SIGNUP !== "closed" });
+  }
+  if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+  if (pathname === "/api/auth/signup") return signedIn(await accounts.signup(await readJsonBody(req)));
+  if (pathname === "/api/auth/login") return signedIn(await accounts.login(await readJsonBody(req), req.socket.remoteAddress));
+  if (pathname === "/api/auth/logout") {
+    accounts.logout(req);
+    res.setHeader("Set-Cookie", accounts.sessionCookie(req, ""));
+    return sendJson(res, 200, { ok: true });
+  }
+  if (pathname === "/api/auth/token") {
+    const user = accounts.authenticate(req);
+    if (!user) return sendJson(res, 401, { error: "Please sign in." });
+    return sendJson(res, 200, { token: accounts.createApiToken(user.id) });
+  }
+  return sendJson(res, 404, { error: "Not found" });
+}
+
+/** Keeps plans in step with Stripe: renewals, failed payments and cancellations. */
+async function handleStripeWebhook(req, res) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    if ((size += chunk.length) > 1024 * 1024) return sendJson(res, 413, { error: "Payload too large" });
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks);
+  const secret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!secret || !accounts.validStripeSignature(raw, req.headers["stripe-signature"], secret)) {
+    return sendJson(res, 400, { error: "Invalid signature" });
+  }
+  const { type, data } = JSON.parse(raw.toString("utf8"));
+  const obj = data?.object || {};
+  if (type === "checkout.session.completed" && obj.payment_status !== "unpaid" && obj.metadata?.userId) {
+    accounts.setPlan((u) => u.id === obj.metadata.userId, obj.metadata.planId || "pro", { stripeSubscriptionId: obj.subscription });
+  } else if (type === "customer.subscription.deleted" || type === "customer.subscription.updated") {
+    const active = type.endsWith("updated") && ["active", "trialing"].includes(obj.status);
+    const plan = active ? obj.metadata?.planId || "pro" : "free";
+    accounts.setPlan((u) => u.stripeSubscriptionId === obj.id, plan);
+  }
+  return sendJson(res, 200, { received: true });
+}
 
 server.on("error", (err) => {
   console.error(err.code === "EADDRINUSE" ? `Port ${PORT} is already in use. Set PORT to another number.` : err.message);
@@ -828,9 +916,9 @@ server.on("error", (err) => {
 });
 
 server.listen(PORT, HOST, () => {
-  ensureInitialDemoClips();
+  if (!ACCOUNTS) ensureInitialDemoClips();
   if (!getFfmpegBinary()) console.error("⚠ FFmpeg not found. Run `npm install`, or set FFMPEG_PATH.");
-  hydrateMissingClips().catch((err) => console.error("Preview rendering stopped:", err.message));
+  if (!ACCOUNTS) hydrateMissingClips().catch((err) => console.error("Preview rendering stopped:", err.message));
   console.log(`\n==================================================================`);
   console.log(`🎬 Dafeild AI Video Studio + Real MP4 Engine running at:`);
   console.log(`   👉 Web Studio:   http://localhost:${PORT}`);

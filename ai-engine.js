@@ -19,7 +19,7 @@ const {
   encodeAnimaticMp4,
   stitchRealH264MovieMp4
 } = require("./ffmpeg-engine");
-const { RENDERS_DIR } = require("./paths");
+const { rendersDir, currentUser, serverEnv } = require("./paths");
 
 // Set DAFEILD_OFFLINE=1 to never contact the free cloud services.
 const isOffline = () => process.env.DAFEILD_OFFLINE === "1";
@@ -94,7 +94,7 @@ async function downloadToRenders(urlStr, filename, headers = {}, timeoutMs = 120
   if (res.statusCode < 200 || res.statusCode >= 300) {
     throw new Error(`HTTP ${res.statusCode} downloading ${urlStr}`);
   }
-  const destPath = path.join(RENDERS_DIR, filename);
+  const destPath = path.join(rendersDir(), filename);
   fs.writeFileSync(destPath, res.buffer);
   return { publicUrl: `/renders/${filename}`, buffer: res.buffer, destPath };
 }
@@ -252,7 +252,7 @@ async function dispatchHuggingFace(clipId, compiled, body, hfToken) {
     const ctype = (res.headers["content-type"] || "").toLowerCase();
     if (ctype.includes("video") || ctype.includes("mp4") || ctype.includes("octet-stream")) {
       const file = `${clipId}.mp4`;
-      fs.writeFileSync(path.join(RENDERS_DIR, file), res.buffer);
+      fs.writeFileSync(path.join(rendersDir(), file), res.buffer);
       return {
         ok: true,
         videoUrl: `/renders/${file}`,
@@ -330,7 +330,7 @@ async function dispatchGoogleGeminiFlow(clipId, compiled, body, geminiKey) {
       if (out.type === "video" && out.data) {
         const mp4Buf = Buffer.from(out.data, "base64");
         const mp4File = `${clipId}.mp4`;
-        fs.writeFileSync(path.join(RENDERS_DIR, mp4File), mp4Buf);
+        fs.writeFileSync(path.join(rendersDir(), mp4File), mp4Buf);
         return {
           ok: true,
           videoUrl: `/renders/${mp4File}`,
@@ -343,8 +343,8 @@ async function dispatchGoogleGeminiFlow(clipId, compiled, body, geminiKey) {
         const imgBuf = Buffer.from(out.data, "base64");
         const jpgFile = `${clipId}.jpg`;
         const mp4File = `${clipId}.mp4`;
-        const jpgPath = path.join(RENDERS_DIR, jpgFile);
-        const mp4Path = path.join(RENDERS_DIR, mp4File);
+        const jpgPath = path.join(rendersDir(), jpgFile);
+        const mp4Path = path.join(rendersDir(), mp4File);
         fs.writeFileSync(jpgPath, imgBuf);
         await encodeRealH264Mp4FromFrames({
           framePaths: [jpgPath],
@@ -487,7 +487,7 @@ const FREE_SPACES = [
 ];
 
 async function dispatchFreeCloudGpu(clipId, compiled, body, keyframePath = null, spaces = FREE_SPACES) {
-  const hfToken = (body.apiKeys?.hfToken || process.env.HF_TOKEN || "").trim();
+  const hfToken = (body.apiKeys?.hfToken || serverEnv().HF_TOKEN || "").trim();
   const [w, h] = body.aspectRatio === "9:16" ? [512, 896] : body.aspectRatio === "1:1" ? [640, 640] : [896, 512];
   const actors = [compiled.soul, compiled.secondarySoul].filter(Boolean).map((s) => s.appearancePrompt);
   const cameras = compiled.selectedCameras.map((c) => c.name).join(" and ") || "locked-off tripod";
@@ -539,8 +539,8 @@ async function dispatchFreeCloudGpu(clipId, compiled, body, keyframePath = null,
 /** Local, non-AI storyboard preview. */
 async function renderAnimaticPreview(clipId, compiled, body) {
   await encodeAnimaticMp4({
-    destMp4Path: path.join(RENDERS_DIR, `${clipId}.mp4`),
-    destJpgPath: path.join(RENDERS_DIR, `${clipId}.jpg`),
+    destMp4Path: path.join(rendersDir(), `${clipId}.mp4`),
+    destJpgPath: path.join(rendersDir(), `${clipId}.jpg`),
     durationSec: Number(body.durationSec || 6),
     aspectRatio: body.aspectRatio || "2.39:1",
         quality: body.renderQuality,
@@ -721,7 +721,7 @@ async function dispatchReplicateVideo(clipId, compiled, body, replicateKey) {
 function saveDataUrlImage(dataUrl, basename) {
   const m = /^data:image\/(png|jpe?g|webp);base64,(.+)$/s.exec(dataUrl || "");
   if (!m) return null;
-  const file = path.join(RENDERS_DIR, `${basename}.${m[1] === "jpeg" ? "jpg" : m[1]}`);
+  const file = path.join(rendersDir(), `${basename}.${m[1] === "jpeg" ? "jpg" : m[1]}`);
   fs.writeFileSync(file, Buffer.from(m[2], "base64"));
   return file;
 }
@@ -730,13 +730,14 @@ function saveDataUrlImage(dataUrl, basename) {
 async function generateWithProviders(clipId, compiled, body, buildComfyWorkflowJson, keyframes, logs) {
   const keys = body.apiKeys || {};
   const { model } = compiled;
-  const gemini = keys.geminiKey || process.env.GEMINI_API_KEY;
-  const openai = keys.openaiKey || process.env.OPENAI_API_KEY;
-  const runway = keys.runwayKey || process.env.RUNWAY_API_KEY;
-  const comfy = keys.comfyUrl || process.env.COMFYUI_URL;
-  const fal = keys.falKey || process.env.FAL_KEY;
-  const replicate = keys.replicateKey || process.env.REPLICATE_API_TOKEN;
-  const hf = keys.hfToken || process.env.HF_TOKEN;
+  const env = serverEnv();
+  const gemini = keys.geminiKey || env.GEMINI_API_KEY;
+  const openai = keys.openaiKey || env.OPENAI_API_KEY;
+  const runway = keys.runwayKey || env.RUNWAY_API_KEY;
+  const comfy = currentUser() ? env.COMFYUI_URL : keys.comfyUrl || env.COMFYUI_URL;
+  const fal = keys.falKey || env.FAL_KEY;
+  const replicate = keys.replicateKey || env.REPLICATE_API_TOKEN;
+  const hf = keys.hfToken || env.HF_TOKEN;
 
   const attempts = [
     ["Google Gemini", gemini && (model.id.startsWith("google-gemini") || model.geminiModel), () => dispatchGoogleGeminiFlow(clipId, compiled, body, gemini)],
@@ -770,12 +771,12 @@ async function executeRealGeneration(clipId, compiled, body, buildComfyWorkflowJ
     saveDataUrlImage(body.keyframeDataUrl, `${clipId}-keyframe`),
     saveDataUrlImage(body.endFrameDataUrl, `${clipId}-endframe`)
   ].filter(Boolean);
-  const mp4 = path.join(RENDERS_DIR, `${clipId}.mp4`);
-  const jpg = path.join(RENDERS_DIR, `${clipId}.jpg`);
+  const mp4 = path.join(rendersDir(), `${clipId}.mp4`);
+  const jpg = path.join(rendersDir(), `${clipId}.jpg`);
 
   let result = await generateWithProviders(clipId, compiled, body, buildComfyWorkflowJson, keyframes, logs);
   if (result && result.mode === "cloud-mp4") {
-    const raw = path.join(RENDERS_DIR, `${clipId}-raw.mp4`);
+    const raw = path.join(rendersDir(), `${clipId}-raw.mp4`);
     fs.renameSync(mp4, raw);
     try {
       await processRawDiffusionVideo({
@@ -1015,13 +1016,13 @@ async function generateAiBridgePrompt(prevClip, nextClip, prevProfile, nextProfi
  * Stitches clips into one H.264 + AAC movie. Each entry is { clip, trimIn, trimOut, transition }.
  */
 async function stitchClipsIntoMovieMp4(movieId, entries) {
-  const clips = entries.map((e) => ({ ...e, path: path.join(RENDERS_DIR, `${e.clip.id}.mp4`) }));
+  const clips = entries.map((e) => ({ ...e, path: path.join(rendersDir(), `${e.clip.id}.mp4`) }));
   const missing = clips.filter((c) => !fs.existsSync(c.path));
   if (missing.length) {
     throw new Error(`These scenes have no rendered video yet: ${missing.map((c) => c.clip.id).join(", ")}`);
   }
   const filename = `${movieId}.mp4`;
-  const res = await stitchRealH264MovieMp4({ clips, destMp4Path: path.join(RENDERS_DIR, filename) });
+  const res = await stitchRealH264MovieMp4({ clips, destMp4Path: path.join(rendersDir(), filename) });
   return {
     movieId,
     mp4Url: `/renders/${filename}`,
@@ -1031,7 +1032,6 @@ async function stitchClipsIntoMovieMp4(movieId, entries) {
 }
 
 module.exports = {
-  RENDERS_DIR,
   callFreeAiLlm,
   callGradioSpace,
   dispatchFreeCloudGpu,
