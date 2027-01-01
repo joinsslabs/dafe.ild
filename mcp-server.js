@@ -20,15 +20,16 @@ const {
   COLOR_GRADING_LUTS,
   AUDIO_SOUNDSCAPES
 } = require("./catalog");
+const { probeMedia, spliceSegmentMp4, extractThumbnail } = require("./ffmpeg-engine");
+const { stateFile, rendersDir } = require("./paths");
 const {
   callFreeAiLlm,
   executeRealGeneration,
+  withCharacterPhoto,
   recognizeSceneProfile,
   generateAiBridgePrompt,
   stitchClipsIntoMovieMp4
 } = require("./ai-engine");
-
-const STATE_FILE = path.join(__dirname, "data", "studio-state.json");
 
 const DEFAULT_STORY_SCRIPT =
   "Detective Kaelen discovers an encrypted holographic signal in rain-slicked Neo-Tokyo. He ascends to the floating Solarpunk Conservatory to meet Elara. Together they unlock the AURUM-9 chronometer as golden light fills the dome.";
@@ -224,7 +225,7 @@ function autoAlignScenesToScript(state, originalStoryOverride = null, options = 
     }
   }
 
-  // 3. Sort & align the active Movie Sequence (`state.timeline`) in exact Script Beat order!
+  // 3. Sort the Movie Sequence into script order, unless the user arranged it by hand.
   if (state.timeline.length > 0) {
     const enrichedTimeline = state.timeline
       .map((item, origIdx) => {
@@ -246,14 +247,16 @@ function autoAlignScenesToScript(state, originalStoryOverride = null, options = 
         };
       })
       .sort((a, b) => {
-        if (a.scriptBeatIndex !== b.scriptBeatIndex) return a.scriptBeatIndex - b.scriptBeatIndex;
+        if (!state.timelineManual && a.scriptBeatIndex !== b.scriptBeatIndex) return a.scriptBeatIndex - b.scriptBeatIndex;
         return a._origIdx - b._origIdx;
       });
 
     state.timeline = enrichedTimeline.map((item, idx) => {
       const prev = idx > 0 ? enrichedTimeline[idx - 1] : null;
       let transition = "cut";
-      if (idx > 0) {
+      if (item.transitionLocked) {
+        transition = item.transition;
+      } else if (idx > 0) {
         transition = prev && prev.setting !== item.setting ? "whip-stitch" : "cross-dissolve";
       }
       const { _origIdx, ...cleanItem } = item;
@@ -302,13 +305,15 @@ function autoAlignScenesToScript(state, originalStoryOverride = null, options = 
 
 function loadState() {
   try {
-    if (fs.existsSync(STATE_FILE)) {
-      return JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    if (fs.existsSync(stateFile())) {
+      return JSON.parse(fs.readFileSync(stateFile(), "utf8"));
     }
   } catch (_) {}
   return {
     soulIds: [...DEFAULT_SOUL_IDS],
     generations: [],
+    movies: [],
+    customModels: [],
     timeline: [],
     connectedMcpServers: [
       {
@@ -318,16 +323,82 @@ function loadState() {
         endpoint: "http://localhost:3456/api/mcp/rpc",
         status: "connected",
         verified: true,
-        toolsCount: 7
+        toolsCount: MCP_TOOLS.length
       }
     ]
   };
 }
 
 function saveState(state) {
-  const dir = path.dirname(STATE_FILE);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), "utf8");
+  fs.mkdirSync(path.dirname(stateFile()), { recursive: true });
+  const tmp = `${stateFile()}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
+  fs.renameSync(tmp, stateFile());
+}
+
+/**
+ * Applies a synchronous change to the freshest state and saves it. Renders take seconds to minutes,
+ * so state loaded before a render is stale afterwards; always write results through this.
+ */
+function updateState(change) {
+  const state = loadState();
+  const result = change(state);
+  saveState(state);
+  return { state, result };
+}
+
+function newClipId(prefix = "clip") {
+  return `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+}
+
+const clampDuration = (value, fallback) => Math.min(300, Math.max(1, Number(value) || fallback));
+
+/** The library entry for a finished render. Duration and cost are what was really produced. */
+function buildClipRecord(id, args, compiled, gen) {
+  return {
+    id,
+    createdAt: new Date().toISOString(),
+    prompt: String(args.prompt).trim(),
+    generationMode: args.generationMode || "text-to-video",
+    compiledPrompt: compiled.compiledPrompt,
+    modelId: compiled.model.id,
+    modelName: compiled.model.name,
+    tier: compiled.model.tier,
+    costUsd: gen.costUsd,
+    cameraStack: compiled.selectedCameras.map((c) => ({ id: c.id, name: c.name, vec: c.vec })),
+    cameraIntensity: Number(args.cameraIntensity ?? 0.85),
+    lens: compiled.lens,
+    motion: compiled.motion || null,
+    vfx: compiled.vfx,
+    soul: compiled.soul || null,
+    secondarySoul: compiled.secondarySoul || null,
+    physics: compiled.physics,
+    lut: compiled.lut,
+    dialogueText: (args.dialogueText || "").trim(),
+    voiceId: args.voiceId || "",
+    speech: gen.speech || null,
+    frameUrl: gen.frameUrl || null,
+    videoUrl: gen.videoUrl,
+    mp4Url: gen.mp4Url,
+    durationSec: gen.durationSec,
+    requestedDurationSec: args.durationSec,
+    aspectRatio: args.aspectRatio || "2.39:1",
+    renderQuality: args.renderQuality === "master" ? "master" : "draft",
+    status: "completed",
+    isPreview: gen.isPreview,
+    notice: gen.notice || null,
+    providerUsed: gen.providerUsed,
+    logs: gen.logs || []
+  };
+}
+
+/** Compiles the prompt, renders the clip and returns its (unsaved) record. */
+async function renderClip(args, idPrefix = "clip") {
+  if (!args.prompt || !String(args.prompt).trim()) throw new Error("Please provide a scene prompt.");
+  const compiled = compileDirectorPrompt(args);
+  const id = newClipId(idPrefix);
+  const source = withCharacterPhoto(args, loadState().soulIds);
+  return buildClipRecord(id, args, compiled, await executeRealGeneration(id, compiled, source, buildComfyWorkflowJson));
 }
 
 function compileDirectorPrompt({
@@ -423,64 +494,42 @@ function compileDirectorPrompt({
   };
 }
 
+/**
+ * A ComfyUI API-format workflow (Wan 2.1 text-to-video) made only of ComfyUI's built-in nodes.
+ * Model files: https://comfyanonymous.github.io/ComfyUI_examples/wan/
+ */
 function buildComfyWorkflowJson(compiled, clipArgs = {}) {
+  const [width, height] = clipArgs.aspectRatio === "9:16" ? [480, 832] : clipArgs.aspectRatio === "1:1" ? [624, 624] : [832, 480];
+  const fps = 16;
+  // Wan is trained on ~5s shots; frame count must be 4n+1.
+  const length = Math.round((Math.min(5, Math.max(1, Number(clipArgs.durationSec) || 5)) * fps) / 4) * 4 + 1;
+  const node = (title, class_type, inputs) => ({ class_type, inputs, _meta: { title } });
   return {
-    _meta: {
-      generator: "Dafeild Studio — Open-Weights ComfyUI MP4 Exporter",
-      model: compiled.model.name,
-      hfRepo: compiled.model.hfRepo || "Wan-AI/Wan2.1-T2V-1.3B",
-      maxDurationSec: 300,
-      costUsd: 0.0
-    },
-    nodes: {
-      "1": {
-        class_type: "LoadDiffusionVideoModel",
-        inputs: {
-          model_repo: compiled.model.hfRepo || "Wan-AI/Wan2.1-T2V-1.3B",
-          precision: "fp8_e4m3fn",
-          teacache_speedup: true
-        }
-      },
-      "2": {
-        class_type: "HiggsfieldDirectorTextEncode",
-        inputs: {
-          positive_prompt: compiled.compiledPrompt,
-          negative_prompt: "blurry, warped face, inconsistent identity, jittery camera, watermark, low frame rate",
-          soul_id_seed: compiled.soul ? compiled.soul.seed : 424242,
-          soul_id_weight: compiled.soul ? compiled.soul.consistencyWeight : 0.0
-        }
-      },
-      "3": {
-        class_type: "CameraTrajectoryControlNet",
-        inputs: {
-          camera_stack: compiled.selectedCameras.map((c) => c.id),
-          intensity: clipArgs.cameraIntensity ?? 0.85,
-          lens_profile: compiled.lens.id
-        }
-      },
-      "4": {
-        class_type: "VideoKSamplerLongForm",
-        inputs: {
-          model: ["1", 0],
-          conditioning: ["2", 0],
-          camera_rig: ["3", 0],
-          steps: 24,
-          cfg: 6.0,
-          fps: 24,
-          duration_sec: Math.min(300, Number(clipArgs.durationSec || 30)),
-          aspect_ratio: clipArgs.aspectRatio || "2.39:1"
-        }
-      },
-      "5": {
-        class_type: "SaveMP4Video",
-        inputs: {
-          samples: ["4", 0],
-          format: "video/mp4",
-          codec: "h264",
-          filename_prefix: "dafeild_shot"
-        }
-      }
-    }
+    1: node("Wan 2.1 diffusion model", "UNETLoader", { unet_name: "wan2.1_t2v_1.3B_fp16.safetensors", weight_dtype: "default" }),
+    2: node("Text encoder", "CLIPLoader", { clip_name: "umt5_xxl_fp8_e4m3fn_scaled.safetensors", type: "wan" }),
+    3: node("VAE", "VAELoader", { vae_name: "wan_2.1_vae.safetensors" }),
+    4: node("Sampling shift", "ModelSamplingSD3", { model: ["1", 0], shift: 8 }),
+    5: node("Director prompt", "CLIPTextEncode", { clip: ["2", 0], text: compiled.compiledPrompt }),
+    6: node("Negative prompt", "CLIPTextEncode", {
+      clip: ["2", 0],
+      text: `blurry, warped face, inconsistent identity, jittery camera, watermark, ${compiled.physics.negativeTag}`
+    }),
+    7: node("Video latent", "EmptyHunyuanLatentVideo", { width, height, length, batch_size: 1 }),
+    8: node("Sampler", "KSampler", {
+      model: ["4", 0],
+      positive: ["5", 0],
+      negative: ["6", 0],
+      latent_image: ["7", 0],
+      seed: compiled.soul ? compiled.soul.seed : Math.floor(Math.random() * 2 ** 32),
+      steps: 30,
+      cfg: 6,
+      sampler_name: "uni_pc",
+      scheduler: "simple",
+      denoise: 1
+    }),
+    9: node("Decode", "VAEDecode", { samples: ["8", 0], vae: ["3", 0] }),
+    10: node("Assemble video", "CreateVideo", { images: ["9", 0], fps }),
+    11: node("Save MP4", "SaveVideo", { video: ["10", 0], filename_prefix: "video/dafeild_shot", format: "mp4", codec: "h264" })
   };
 }
 
@@ -488,7 +537,7 @@ const MCP_TOOLS = [
   {
     name: "list_video_models",
     description:
-      "List available AI video generation models in Dafeild Studio, including Google Flow (Gemini Omni 1.2 Flash & Free AI Studio Nano Banana), 100% FREE open-source models (Wan 2.1 Free, LTX-Video Free, CogVideoX Free, Mochi 1), and ultra-cheap serverless models ($0.02-$0.14/shot), all supporting up to 5 minutes (300s) MP4 output.",
+      "List available AI video generation models in Dafeild Studio, including Google Flow (Gemini Omni 1.2 Flash & Free AI Studio Nano Banana), 100% FREE open-source models (Wan 2.1 Free, LTX-Video Free, CogVideoX Free, Mochi 1), and ultra-cheap serverless models ($0.02-$0.14/shot).",
     inputSchema: {
       type: "object",
       properties: {
@@ -507,7 +556,7 @@ const MCP_TOOLS = [
   {
     name: "generate_ai_video",
     description:
-      "Generate a real AI .mp4 video shot (from 5 seconds up to 5 minutes / 300 seconds) using Higgsfield-style stacked camera controls, cinema lens optics, character Soul ID consistency, VFX presets, and free or ultra-cheap AI models.",
+      "Generate an .mp4 video shot with stacked camera controls, lens optics, character Soul IDs and VFX presets. Uses a configured provider key or the free HuggingFace GPU Spaces. If no AI provider can serve the request it returns a local, non-AI animatic preview: check `clip.isPreview` and `clip.notice`.",
     inputSchema: {
       type: "object",
       required: ["prompt"],
@@ -550,13 +599,18 @@ const MCP_TOOLS = [
           type: "string",
           description: "Optional Soul ID for persistent character identity across cuts (e.g. 'soul-kaelen', 'soul-elara')."
         },
+        voiceId: {
+          type: "string",
+          enum: ["female", "male", "female-british", "male-british"],
+          description: "Optional voice for the spoken dialogue."
+        },
         dialogueText: {
           type: "string",
-          description: "Optional character spoken dialogue for Lip-Sync & Web Speech synthesis."
+          description: "Optional line spoken aloud in the clip (up to 500 characters). Mouth movements are not synced."
         },
         durationSec: {
           type: "number",
-          description: "Video duration in seconds from 5 up to 300 (5 minutes)."
+          description: "Requested duration in seconds (1-300). AI providers return what their model supports, usually 3-12s; `clip.durationSec` is the real length."
         },
         aspectRatio: {
           type: "string",
@@ -634,7 +688,7 @@ const MCP_TOOLS = [
   {
     name: "export_comfyui_workflow",
     description:
-      "Export a ready-to-run ComfyUI open-weights workflow JSON (Wan 2.1 / LTX-Video / HunyuanVideo) with Higgsfield camera trajectory and Soul ID nodes.",
+      "Export a ComfyUI API-format workflow (Wan 2.1 text-to-video, built-in nodes only) carrying the full director prompt and the Soul ID seed.",
     inputSchema: {
       type: "object",
       required: ["prompt"],
@@ -751,6 +805,7 @@ async function performSceneRecognitionAndAutoPatch({
   const storyTheme = (originalStory || anchorClip.prompt || "Cinematic story").trim();
 
   const patchesApplied = [];
+  const harmonizedIds = [];
 
   // 1. Harmonize Character Identity (Soul ID) & Lens Optics across clips
   targetClips.forEach((clip, idx) => {
@@ -761,6 +816,7 @@ async function performSceneRecognitionAndAutoPatch({
         `Shot #${idx + 1} (${clip.id}): Patched Character Continuity from '${prevChar}' -> '${anchorSoul.name}' (Seed ${anchorSoul.seed})`
       );
     }
+    harmonizedIds.push(clip.id);
     if (!clip.lens || clip.lens.id !== anchorLens.id) {
       clip.lens = anchorLens;
       patchesApplied.push(
@@ -782,10 +838,9 @@ async function performSceneRecognitionAndAutoPatch({
       storyTheme
     );
 
-    const durationSec = 60;
     const bridgeArgs = {
       prompt: bridgePrompt,
-      generationMode: "first-last-frame",
+      generationMode: "story-auto-patch",
       modelId: modelId || anchorClip.modelId || "google-gemini-omni-free",
       cameraStack: ["dolly-in", "parallax-slide"],
       cameraIntensity: 0.85,
@@ -794,96 +849,102 @@ async function performSceneRecognitionAndAutoPatch({
       vfxId: anchorClip.vfx?.id || "none",
       soulId: anchorSoul.id,
       aspectRatio: anchorClip.aspectRatio || "2.39:1",
-      durationSec,
+      renderQuality: anchorClip.renderQuality,
+      durationSec: 5,
       apiKeys
     };
-
-    const compiled = compileDirectorPrompt(bridgeArgs);
-    const bridgeId = "clip-patch-" + Date.now().toString(36);
-    const genRes = await executeRealGeneration(bridgeId, compiled, bridgeArgs, buildComfyWorkflowJson);
-
-    bridgeClip = {
-      id: bridgeId,
-      createdAt: new Date().toISOString(),
-      prompt: bridgePrompt,
-      generationMode: "story-auto-patch",
-      compiledPrompt: compiled.compiledPrompt,
-      modelId: compiled.model.id,
-      modelName: compiled.model.name,
-      tier: compiled.model.tier,
-      costUsd: compiled.model.costPerClipUsd,
-      cameraStack: compiled.selectedCameras.map((c) => ({ id: c.id, name: c.name, vec: c.vec })),
-      cameraIntensity: 0.85,
-      lens: compiled.lens,
-      motion: compiled.motion,
-      vfx: compiled.vfx,
-      soul: compiled.soul,
-      dialogueText: "",
-      frameUrl: genRes.frameUrl || null,
-      videoUrl: genRes.videoUrl || `/renders/${bridgeId}.mp4`,
-      mp4Url: genRes.mp4Url || `/renders/${bridgeId}.mp4`,
-      durationSec,
-      aspectRatio: bridgeArgs.aspectRatio,
-      status: "completed",
-      isAutoPatchedBridge: true,
-      providerUsed: `Dafeild Story Auto-Patcher (${genRes.providerUsed})`
-    };
-
-    state.generations.unshift(bridgeClip);
+    bridgeClip = { ...(await renderClip(bridgeArgs, "clip-patch")), isAutoPatchedBridge: true };
     patchesApplied.push(
-      `Generated & Inserted AI Bridge Scene (${bridgeId}, ${durationSec}s H.264 .MP4) connecting '${firstScene.setting}' -> '${lastScene.setting}' to follow original story.`
+      `Inserted bridge scene ${bridgeClip.id} (${bridgeClip.durationSec}s, ${bridgeClip.providerUsed}) connecting '${firstScene.setting}' -> '${lastScene.setting}'.`
     );
   }
 
-  // 3. Rebuild & Auto-Align the Master Sequence Timeline in story script order
-  const finalSequenceClips = [...targetClips];
-  if (bridgeClip && finalSequenceClips.length >= 2) {
-    finalSequenceClips.splice(1, 0, bridgeClip);
-  } else if (bridgeClip) {
-    finalSequenceClips.push(bridgeClip);
-  }
-
-  state.timeline = finalSequenceClips.map((c, idx) => ({
-    timelineId: `tl-patch-${idx}-${Date.now().toString(36)}`,
-    clipId: c.id,
-    prompt: c.prompt,
-    modelName: c.modelName,
-    durationSec: c.durationSec,
-    transition: idx === 0 ? "cut" : "cross-dissolve"
-  }));
-
-  const alignReport = autoAlignScenesToScript(state, storyTheme);
-  const allPatches = [...patchesApplied, ...(alignReport.patchesApplied || [])];
-  saveState(state);
+  // 3. Rebuild the sequence on fresh state: keep the user's cuts, add the bridge after the first shot
+  const { state: saved, result: alignReport } = updateState((fresh) => {
+    fresh.generations.forEach((clip) => {
+      if (harmonizedIds.includes(clip.id)) Object.assign(clip, { soul: anchorSoul, lens: anchorLens });
+    });
+    const sequence = targetClips
+      .filter((c) => fresh.generations.some((g) => g.id === c.id))
+      .map((c, i) => fresh.timeline.find((t) => t.clipId === c.id) || timelineEntry(c, i ? "cross-dissolve" : "cut"));
+    if (bridgeClip) {
+      fresh.generations.unshift(bridgeClip);
+      sequence.splice(1, 0, timelineEntry(bridgeClip, "cross-dissolve"));
+    }
+    fresh.timeline = sequence;
+    // The bridge has a deliberate position, so this order must not be re-sorted.
+    fresh.timelineManual = true;
+    return autoAlignScenesToScript(fresh, storyTheme);
+  });
 
   return {
     originalStory: storyTheme,
     recognizedScenes: alignReport.recognizedScenes || recognizedScenes,
-    patchesApplied: allPatches,
+    patchesApplied: [...patchesApplied, ...(alignReport.patchesApplied || [])],
     bridgeClip,
-    timeline: state.timeline,
-    generations: state.generations,
+    timeline: saved.timeline,
+    generations: saved.generations,
     alignmentReport: alignReport
   };
 }
 
+function timelineEntry(clip, transition = "cut") {
+  return {
+    timelineId: newClipId("tl"),
+    clipId: clip.id,
+    prompt: clip.prompt,
+    modelName: clip.modelName,
+    durationSec: clip.durationSec,
+    transition
+  };
+}
+
+/** Saves the user's own arrangement: order, trims and transitions. */
+function saveTimelineArrangement(state, items) {
+  if (!Array.isArray(items)) throw new Error("items must be an array of timeline entries");
+  const byId = new Map(state.timeline.map((t) => [t.timelineId, t]));
+  const arranged = items.map((it) => {
+    const entry = byId.get(it.timelineId);
+    if (!entry) return null;
+    byId.delete(it.timelineId);
+    const dur = entry.durationSec;
+    const trimIn = Math.min(Math.max(0, Number(it.trimIn) || 0), Math.max(0, dur - 0.5));
+    const trimOut = Math.min(dur, Math.max(trimIn + 0.5, Number(it.trimOut) || dur));
+    return {
+      ...entry,
+      trimIn,
+      trimOut,
+      transition: it.transition || entry.transition,
+      transitionLocked: true // an arrangement is explicit; auto-align must not re-guess it
+    };
+  });
+  const kept = arranged.filter(Boolean);
+  const before = state.timeline.map((t) => t.timelineId).join();
+  state.timeline = [...kept, ...byId.values()];
+  if (state.timeline.map((t) => t.timelineId).join() !== before) state.timelineManual = true;
+  return state.timeline;
+}
+
 async function performStitchFullMovie({ title = "Dafeild Stitched Master Movie", clipIds = [] } = {}) {
   const state = loadState();
-  let orderedClips = [];
-  if (Array.isArray(clipIds) && clipIds.length > 0) {
-    orderedClips = clipIds.map((id) => state.generations.find((g) => g.id === id)).filter(Boolean);
-  } else if (state.timeline && state.timeline.length > 0) {
-    orderedClips = state.timeline.map((t) => state.generations.find((g) => g.id === t.clipId)).filter(Boolean);
-  } else {
-    orderedClips = state.generations.slice(0, 3);
-  }
+  const find = (id) => state.generations.find((g) => g.id === id);
+  const picked =
+    Array.isArray(clipIds) && clipIds.length > 0
+      ? clipIds.map((clipId) => ({ transition: "cut", ...state.timeline.find((t) => t.clipId === clipId), clipId }))
+      : state.timeline.length > 0
+      ? state.timeline
+      : state.generations.slice(0, 3).map((g) => ({ clipId: g.id, transition: "cut" }));
+  const entries = picked
+    .map(({ clipId, trimIn, trimOut, transition }) => ({ clip: find(clipId), trimIn, trimOut, transition }))
+    .filter((e) => e.clip);
 
-  if (orderedClips.length === 0) {
+  if (entries.length === 0) {
     throw new Error("No clips found to stitch into a movie.");
   }
+  const orderedClips = entries.map((e) => e.clip);
 
-  const movieId = "movie-" + Date.now().toString(36);
-  const stitchRes = await stitchClipsIntoMovieMp4(movieId, orderedClips);
+  const movieId = newClipId("movie");
+  const stitchRes = await stitchClipsIntoMovieMp4(movieId, entries);
 
   const movieRecord = {
     id: movieId,
@@ -902,15 +963,13 @@ async function performStitchFullMovie({ title = "Dafeild Stitched Master Movie",
     }))
   };
 
-  if (!state.movies) state.movies = [];
-  state.movies.unshift(movieRecord);
-  saveState(state);
-
-  return {
-    movie: movieRecord,
-    movies: state.movies
-  };
+  const { state: saved } = updateState((fresh) => {
+    fresh.movies = [movieRecord, ...(fresh.movies || [])];
+  });
+  return { movie: movieRecord, movies: saved.movies };
 }
+
+const MAX_SCRIPT_SCENES = 8;
 
 /**
  * Solves Limitation #6 & #1: 1-Click Script-to-Full-Movie Autonomous Director
@@ -925,9 +984,12 @@ async function performScriptToFullMovie({
   lensId = "cooke-anamorphic",
   lutId = "kodak-2383",
   physicsId = "rigid-realism",
-  durationPerSceneSec = 60,
+  durationPerSceneSec = 10,
+  aspectRatio = "2.39:1",
+  renderQuality = "draft",
   apiKeys = {}
 } = {}) {
+  if (!String(scriptText).trim()) throw new Error("Please provide a story script.");
   let rawBeats = scriptText
     .split(/(?<=[.!?])\s+|\n+/)
     .map((s) => s.trim())
@@ -947,7 +1009,7 @@ async function performScriptToFullMovie({
 
   const beats =
     rawBeats.length >= 2
-      ? rawBeats.slice(0, 4)
+      ? rawBeats.slice(0, MAX_SCRIPT_SCENES)
       : [
           `Establishing shot: ${scriptText || "Detective Kaelen discovers an encrypted beacon in rain-slicked Neo-Tokyo"}`,
           `Rising action: ${scriptText || "Kaelen ascends to the Solarpunk Conservatory and confronts Elara over the signal"}`,
@@ -961,15 +1023,14 @@ async function performScriptToFullMovie({
     ["bullet-time", "crash-zoom"]
   ];
 
-  const state = loadState();
   const createdClips = [];
 
   for (let i = 0; i < beats.length; i++) {
     const beatPrompt = beats[i];
-    const sceneDur = Math.min(300, Math.max(5, Number(durationPerSceneSec || 60)));
+    const sceneDur = clampDuration(durationPerSceneSec, 10);
     const sceneArgs = {
       prompt: `Scene ${i + 1} of ${beats.length}: ${beatPrompt}`,
-      generationMode: "text-to-video",
+      generationMode: "script-to-movie",
       modelId,
       cameraStack: cameraProgression[i % cameraProgression.length],
       cameraIntensity: 0.86,
@@ -980,58 +1041,23 @@ async function performScriptToFullMovie({
       secondarySoulId,
       physicsId,
       lutId,
-      aspectRatio: "2.39:1",
+      aspectRatio,
+      renderQuality,
       durationSec: sceneDur,
       apiKeys
     };
 
-    const compiled = compileDirectorPrompt(sceneArgs);
-    const clipId = `clip-s${i + 1}-` + Date.now().toString(36) + i;
-    const genRes = await executeRealGeneration(clipId, compiled, sceneArgs, buildComfyWorkflowJson);
-
-    const newClip = {
-      id: clipId,
-      createdAt: new Date().toISOString(),
-      prompt: sceneArgs.prompt,
-      generationMode: "script-to-movie",
-      compiledPrompt: compiled.compiledPrompt,
-      modelId: compiled.model.id,
-      modelName: compiled.model.name,
-      tier: compiled.model.tier,
-      costUsd: compiled.model.costPerClipUsd,
-      cameraStack: compiled.selectedCameras.map((c) => ({ id: c.id, name: c.name, vec: c.vec })),
-      cameraIntensity: 0.86,
-      lens: compiled.lens,
-      motion: compiled.motion,
-      vfx: compiled.vfx,
-      soul: compiled.soul,
-      secondarySoul: compiled.secondarySoul || null,
-      physics: compiled.physics,
-      lut: compiled.lut,
-      dialogueText: "",
-      frameUrl: genRes.frameUrl || null,
-      videoUrl: genRes.videoUrl || `/renders/${clipId}.mp4`,
-      mp4Url: genRes.mp4Url || `/renders/${clipId}.mp4`,
-      durationSec: sceneDur,
-      aspectRatio: "2.39:1",
-      status: "completed",
-      providerUsed: genRes.providerUsed
-    };
-
-    state.generations.unshift(newClip);
+    const newClip = await renderClip(sceneArgs, `clip-s${i + 1}`);
     createdClips.push(newClip);
+    // Save each scene as it finishes, so a later failure does not lose it
+    updateState((fresh) => fresh.generations.unshift(newClip));
   }
 
-  state.timeline = createdClips.map((c, idx) => ({
-    timelineId: `tl-script-${idx}-${Date.now().toString(36)}`,
-    clipId: c.id,
-    prompt: c.prompt,
-    modelName: c.modelName,
-    durationSec: c.durationSec,
-    transition: idx === 0 ? "cut" : "cross-dissolve"
-  }));
-
-  saveState(state);
+  updateState((fresh) => {
+    fresh.originalStory = scriptText.trim();
+    fresh.timelineManual = true; // already in script order
+    fresh.timeline = createdClips.map((c, i) => timelineEntry(c, i ? "cross-dissolve" : "cut"));
+  });
 
   const stitched = await performStitchFullMovie({
     title: "Dafeild Script-to-Movie Master",
@@ -1049,8 +1075,8 @@ async function performScriptToFullMovie({
 }
 
 /**
- * Solves Limitation #2: Surgical Frame-Range & Region In-Paint Retake
- * Patches a specific [startSec..endSec] window or detail without losing the clip's character seed, lens, or camera rig.
+ * Surgical retake: renders new footage for [startSec, endSec] and splices it into the clip. The
+ * picture outside that window and the soundtrack stay as they were. The previous take is kept.
  */
 async function performSurgicalSceneRetake({
   clipId,
@@ -1059,58 +1085,76 @@ async function performSurgicalSceneRetake({
   retakeInstruction = "",
   apiKeys = {}
 } = {}) {
-  const state = loadState();
-  const target = state.generations.find((g) => g.id === clipId) || state.generations[0];
-  if (!target) {
-    throw new Error("Target clip not found for surgical retake.");
+  const target = loadState().generations.find((g) => g.id === clipId);
+  if (!target) throw new Error(`Clip '${clipId}' not found.`);
+  if (!String(retakeInstruction).trim()) throw new Error("Please describe what the retake should change.");
+
+  const basePath = path.join(rendersDir(), `${target.id}.mp4`);
+  const total = (await probeMedia(basePath)).durationSec;
+  const start = Math.max(0, Number(startSec) || 0);
+  const end = Math.min(total, Number(endSec) || total);
+  if (end - start < 0.5) {
+    throw new Error(`Choose a window of at least 0.5s inside this ${total.toFixed(1)}s clip (got ${startSec}s-${endSec}s).`);
   }
 
-  const patchedPrompt = `${target.prompt} — [SURGICAL FRAME RETAKE (${startSec}s-${endSec}s ONLY, LOCK SEED & BACKGROUND)]: ${retakeInstruction}`;
-  const retakeArgs = {
-    prompt: patchedPrompt,
-    generationMode: "surgical-inpaint-retake",
-    modelId: target.modelId || "google-gemini-omni-free",
+  const args = {
+    prompt: `${target.prompt}. ${retakeInstruction}`,
+    modelId: target.modelId,
     cameraStack: (target.cameraStack || []).map((c) => c.id),
-    cameraIntensity: target.cameraIntensity || 0.85,
-    lensId: target.lens?.id || "cooke-anamorphic",
-    motionId: target.motion?.id || "hero-walk",
-    vfxId: target.vfx?.id || "none",
-    soulId: target.soul?.id || "soul-kaelen",
+    cameraIntensity: target.cameraIntensity ?? 0.85,
+    lensId: target.lens?.id,
+    motionId: target.motion?.id,
+    vfxId: target.vfx?.id,
+    soulId: target.soul?.id || null,
     secondarySoulId: target.secondarySoul?.id || null,
-    physicsId: target.physics?.id || "rigid-realism",
-    lutId: target.lut?.id || "kodak-2383",
-    aspectRatio: target.aspectRatio || "2.39:1",
-    durationSec: target.durationSec || 60,
+    physicsId: target.physics?.id,
+    lutId: target.lut?.id,
+    aspectRatio: target.aspectRatio,
+    renderQuality: target.renderQuality,
+    durationSec: end - start,
     apiKeys
   };
+  // A retake that covers the spoken line has to speak it again
+  if (start < (target.speech?.speechEndSec || 0)) {
+    Object.assign(args, { dialogueText: target.dialogueText, voiceId: target.voiceId });
+  }
+  const take = (target.surgicalRetakeHistory || []).length + 1;
+  const segmentId = `${target.id}-segment${take}`;
+  const previousFile = `${target.id}-take${take}.mp4`;
+  const source = withCharacterPhoto(args, loadState().soulIds);
+  const gen = await executeRealGeneration(segmentId, compileDirectorPrompt(args), source, buildComfyWorkflowJson);
 
-  const compiled = compileDirectorPrompt(retakeArgs);
-  const genRes = await executeRealGeneration(target.id, compiled, retakeArgs, buildComfyWorkflowJson);
+  const segmentPath = path.join(rendersDir(), `${segmentId}.mp4`);
+  fs.copyFileSync(basePath, path.join(rendersDir(), previousFile));
+  await spliceSegmentMp4({ baseMp4Path: basePath, segmentMp4Path: segmentPath, startSec: start, endSec: end, destMp4Path: basePath });
+  if (start < 0.25) await extractThumbnail(basePath, path.join(rendersDir(), `${target.id}.jpg`));
+  for (const ext of ["mp4", "jpg"]) fs.rmSync(path.join(rendersDir(), `${segmentId}.${ext}`), { force: true });
 
-  target.prompt = patchedPrompt;
-  target.compiledPrompt = compiled.compiledPrompt;
-  target.frameUrl = genRes.frameUrl || target.frameUrl;
-  target.videoUrl = genRes.videoUrl || target.videoUrl;
-  target.mp4Url = genRes.mp4Url || target.mp4Url;
-  target.surgicalRetakeHistory = target.surgicalRetakeHistory || [];
-  target.surgicalRetakeHistory.push({
-    at: new Date().toISOString(),
-    window: `${startSec}s-${endSec}s`,
-    instruction: retakeInstruction
+  const { state, result: patchedClip } = updateState((fresh) => {
+    const clip = fresh.generations.find((g) => g.id === clipId);
+    if (!clip) throw new Error("The clip was removed while the retake was rendering.");
+    clip.notice = gen.notice || null;
+    clip.surgicalRetakeHistory = [
+      ...(clip.surgicalRetakeHistory || []),
+      {
+        at: new Date().toISOString(),
+        window: `${start}s-${Math.round(end * 10) / 10}s`,
+        instruction: retakeInstruction,
+        providerUsed: gen.providerUsed,
+        isPreview: gen.isPreview,
+        previousMp4Url: `/renders/${previousFile}`
+      }
+    ];
+    return clip;
   });
-
-  saveState(state);
-  return {
-    patchedClip: target,
-    generations: state.generations
-  };
+  return { patchedClip, generations: state.generations };
 }
 
 async function executeMcpTool(name, args = {}) {
   const state = loadState();
 
   if (name === "list_video_models") {
-    let models = [...VIDEO_MODELS];
+    let models = [...VIDEO_MODELS, ...(state.customModels || [])];
     if (args.tier && args.tier !== "all") {
       models = models.filter((m) => m.tier === args.tier);
     }
@@ -1153,44 +1197,11 @@ async function executeMcpTool(name, args = {}) {
   }
 
   if (name === "generate_ai_video") {
-    const durationSec = Math.min(300, Math.max(5, Number(args.durationSec || 30)));
-    const fullArgs = { ...args, durationSec };
-    const compiled = compileDirectorPrompt(fullArgs);
-    const clipId = "clip-" + Date.now().toString(36);
-    const genResult = await executeRealGeneration(clipId, compiled, fullArgs, buildComfyWorkflowJson);
-
-    const newClip = {
-      id: clipId,
-      createdAt: new Date().toISOString(),
-      prompt: args.prompt,
-      generationMode: args.generationMode || "text-to-video",
-      compiledPrompt: compiled.compiledPrompt,
-      modelId: compiled.model.id,
-      modelName: compiled.model.name,
-      tier: compiled.model.tier,
-      costUsd: compiled.model.costPerClipUsd,
-      cameraStack: compiled.selectedCameras.map((c) => ({ id: c.id, name: c.name, vec: c.vec })),
-      cameraIntensity: args.cameraIntensity ?? 0.85,
-      lens: compiled.lens,
-      motion: compiled.motion || null,
-      vfx: compiled.vfx || VFX_PRESETS[0],
-      soul: compiled.soul || null,
-      dialogueText: args.dialogueText || "",
-      durationSec,
-      aspectRatio: args.aspectRatio || "2.39:1",
-      frameUrl: genResult.frameUrl || null,
-      videoUrl: genResult.videoUrl || `/renders/${clipId}.mp4`,
-      mp4Url: genResult.mp4Url || `/renders/${clipId}.mp4`,
-      status: "completed",
-      source: "mcp-tool",
-      providerUsed: genResult.providerUsed,
-      logs: genResult.logs || []
-    };
-    state.generations.unshift(newClip);
-    saveState(state);
+    const clip = { ...(await renderClip({ ...args, durationSec: clampDuration(args.durationSec, 10) })), source: "mcp-tool" };
+    updateState((fresh) => fresh.generations.unshift(clip));
     return {
-      message: `Generated real MP4 video '${clipId}' (${durationSec}s) using ${genResult.providerUsed}`,
-      clip: newClip
+      message: `Rendered '${clip.id}' (${clip.durationSec}s) with ${clip.providerUsed}.${clip.notice ? ` ${clip.notice}` : ""}`,
+      clip
     };
   }
 
@@ -1199,14 +1210,7 @@ async function executeMcpTool(name, args = {}) {
     if (!clip) {
       throw new Error(`Clip '${args.clipId}' not found in generations.`);
     }
-    const entry = {
-      timelineId: "tl-" + Date.now().toString(36),
-      clipId: clip.id,
-      prompt: clip.prompt,
-      modelName: clip.modelName,
-      durationSec: clip.durationSec,
-      transition: args.transition || "cut"
-    };
+    const entry = { ...timelineEntry(clip, args.transition || "cut"), transitionLocked: Boolean(args.transition) };
     state.timeline.push(entry);
     saveState(state);
     return { added: entry, timelineLength: state.timeline.length };
@@ -1257,6 +1261,9 @@ async function executeMcpTool(name, args = {}) {
 }
 
 async function handleMcpJsonRpc(request) {
+  if (!request || typeof request !== "object" || typeof request.method !== "string") {
+    return { jsonrpc: "2.0", id: request?.id ?? null, error: { code: -32600, message: "Invalid Request" } };
+  }
   const { jsonrpc = "2.0", id, method, params = {} } = request;
 
   try {
@@ -1272,16 +1279,16 @@ async function handleMcpJsonRpc(request) {
           },
           capabilities: {
             tools: { listChanged: false },
-            resources: { listChanged: false },
-            prompts: { listChanged: false }
+            resources: { listChanged: false }
           }
         }
       };
     }
 
-    if (method === "notifications/initialized") {
-      return null;
-    }
+    // Notifications never get a reply
+    if (id === undefined) return null;
+
+    if (method === "ping") return { jsonrpc, id, result: {} };
 
     if (method === "tools/list") {
       return {
@@ -1296,7 +1303,13 @@ async function handleMcpJsonRpc(request) {
     if (method === "tools/call") {
       const toolName = params.name;
       const toolArgs = params.arguments || {};
-      const output = await executeMcpTool(toolName, toolArgs);
+      let output;
+      try {
+        output = await executeMcpTool(toolName, toolArgs);
+      } catch (err) {
+        // Per the MCP spec, tool failures are results the model can read, not protocol errors
+        return { jsonrpc, id, result: { content: [{ type: "text", text: err.message }], isError: true } };
+      }
       return {
         jsonrpc,
         id,
@@ -1347,6 +1360,7 @@ async function handleMcpJsonRpc(request) {
       if (uri === "dafeild://models/catalog" || uri === "dafield://models/catalog") data = VIDEO_MODELS;
       else if (uri === "dafeild://characters/soul-ids" || uri === "dafield://characters/soul-ids") data = state.soulIds;
       else if (uri === "dafeild://studio/generations" || uri === "dafield://studio/generations") data = state.generations;
+      else return { jsonrpc, id, error: { code: -32002, message: `Resource not found: ${uri}` } };
       return {
         jsonrpc,
         id,
@@ -1423,6 +1437,11 @@ module.exports = {
   performStitchFullMovie,
   performScriptToFullMovie,
   performSurgicalSceneRetake,
+  renderClip,
+  saveTimelineArrangement,
+  timelineEntry,
+  clampDuration,
   loadState,
-  saveState
+  saveState,
+  updateState
 };
