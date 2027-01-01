@@ -38,6 +38,7 @@ const { renderAnimaticPreview, probeExternalMcpServer, saveDataUrlImage } = requ
 const { cropToVerticalMp4, buildTrailerMp4, getFfmpegBinary } = require("./ffmpeg-engine");
 const { RENDERS_DIR, rendersDir, currentUser, runAs, serverEnv } = require("./paths");
 const accounts = require("./accounts");
+const jobs = require("./jobs");
 const { speak } = require("./voice-engine");
 const https = require("https");
 
@@ -81,6 +82,7 @@ function sendJson(res, statusCode, payload) {
 const httpError = (statusCode, message) => Object.assign(new Error(message), { statusCode });
 
 function readJsonBody(req) {
+  if (req.parsedBody) return Promise.resolve(req.parsedBody); // already read for a background job
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
@@ -373,6 +375,17 @@ async function handleRequest(req, res) {
           return handleRequest(req, res);
         });
       }
+    }
+
+    // Slow renders can run in the background: "Prefer: respond-async" returns a job to poll
+    if (req.method === "POST" && SLOW_ROUTES.has(pathname) && req.headers.prefer === "respond-async") {
+      const body = await readJsonBody(req);
+      const id = jobs.start(() => runCaptured({ method: "POST", url: req.url, headers: { host: req.headers.host }, socket: req.socket, parsedBody: body }));
+      return id ? sendJson(res, 202, { jobId: id }) : sendJson(res, 429, { error: "Too many renders waiting. Let some finish first." });
+    }
+    if (pathname.startsWith("/api/jobs/") && req.method === "GET") {
+      const job = jobs.get(pathname.slice("/api/jobs/".length));
+      return job ? sendJson(res, 200, job) : sendJson(res, 404, { error: "That render is no longer tracked. Reload to see your scenes." });
     }
 
     // 1. Studio Full Catalog & State
@@ -902,6 +915,21 @@ async function handleRequest(req, res) {
     if (status === 500) console.error(`${req.method} ${req.url}:`, err.message);
     sendJson(res, status, { error: err.message || "Internal server error" });
   }
+}
+
+const SLOW_ROUTES = new Set(["/api/generate", "/api/movie/stitch", "/api/movie/surgical-retake", "/api/movie/from-script", "/api/movie/auto-patch", "/api/export/vertical", "/api/export/trailer"]);
+
+/** Runs a request through the normal routes and keeps the JSON answer. */
+async function runCaptured(req) {
+  const out = { status: 200, body: {} };
+  const res = {
+    headersSent: false,
+    setHeader() {},
+    writeHead(status) { out.status = status; },
+    end(text) { this.headersSent = true; out.body = JSON.parse(text || "{}"); }
+  };
+  await handleRequest(req, res);
+  return out;
 }
 
 async function handleAuth(req, res, pathname) {

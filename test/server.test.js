@@ -153,3 +153,17 @@ test("a photo character starts its scenes from the photo, and deleting it remove
   await fetch(`${BASE}/api/soul-id/${soul.id}`, { method: "DELETE" });
   assert.strictEqual((await fetch(BASE + soul.photoUrl)).status, 404);
 });
+
+test("a slow render can run as a background job that is polled", async () => {
+  const res = await fetch(`${BASE}/api/generate`, { method: "POST", headers: { prefer: "respond-async" }, body: JSON.stringify({ standalone: true, prompt: "a kite", durationSec: 2 }) });
+  assert.strictEqual(res.status, 202);
+  const { jobId } = await res.json();
+  let job;
+  for (let i = 0; i < 200 && !job?.done; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    job = await (await fetch(`${BASE}/api/jobs/${jobId}`)).json();
+  }
+  assert.strictEqual(job.status, 200);
+  assert.strictEqual(job.body.clip.prompt, "a kite");
+  assert.strictEqual((await fetch(`${BASE}/api/jobs/nope`)).status, 404);
+});

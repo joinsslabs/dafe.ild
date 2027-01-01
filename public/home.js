@@ -31,9 +31,27 @@ function toast(message, kind = "info") {
 async function api(url, body, method = body === undefined ? "GET" : "POST") {
   let res;
   try {
-    res = await fetch(url, { method, headers: body === undefined ? {} : { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+    res = await fetch(url, { method, headers: body === undefined ? {} : { "Content-Type": "application/json", Prefer: "respond-async" }, body: body === undefined ? undefined : JSON.stringify(body) });
   } catch (_) {
     throw new Error("Cannot reach the studio server. Is it still running?");
+  }
+  // Renders run as background jobs, so a host's request time limit cannot cut them off
+  if (res.status === 202) {
+    const { jobId } = await res.json();
+    for (let misses = 0; ; ) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const poll = await fetch(`/api/jobs/${jobId}`).catch(() => null);
+      const job = poll && (await poll.json().catch(() => null));
+      if (!job || (!poll.ok && poll.status !== 404)) {
+        if (++misses > 15) throw new Error("Lost contact with the studio. Reload to check your scenes.");
+        continue;
+      }
+      if (job.error) throw new Error(job.error);
+      misses = 0;
+      if (!job.done) continue;
+      if (job.status >= 400 || job.body.error) throw new Error(job.body.error || `Request failed (HTTP ${job.status})`);
+      return job.body;
+    }
   }
   const out = await res.json().catch(() => ({}));
   if (!res.ok || out.error) throw new Error(out.error || `Request failed (HTTP ${res.status})`);

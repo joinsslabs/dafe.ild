@@ -49,6 +49,8 @@ Type a line and it is spoken in the clip, over the existing sound. It uses OpenA
 otherwise the free Kokoro voice model on your computer (installed by `npm install`, about 400MB, plus a
 90MB model downloaded the first time). Mouth movements are not synced.
 
+Hosting it on a Node.js plan: see [DEPLOY.md](DEPLOY.md).
+
 ## Accounts
 
 Accounts turn on by themselves when `HOST` lets other machines connect, or with `DAFEILD_ACCOUNTS=1`.

@@ -79,6 +79,20 @@ test("each account has its own library and files", async () => {
   assert.strictEqual((await call("/api/mcp/servers", { cookie: bo, body: { endpoint: "http://127.0.0.1:1" } })).status, 403);
 });
 
+test("a background render belongs to the account that started it", async () => {
+  const [ed, fi] = [await signup("ed@example.com"), await signup("fi@example.com")];
+  const started = await call("/api/generate", { cookie: ed, headers: { prefer: "respond-async" }, body: { standalone: true, prompt: "a kite", durationSec: 2 } });
+  assert.strictEqual(started.status, 202);
+  const url = `/api/jobs/${started.json.jobId}`;
+  assert.strictEqual((await call(url, { cookie: fi })).status, 404);
+  let job = {};
+  for (let i = 0; i < 200 && !job.done; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    job = (await call(url, { cookie: ed })).json;
+  }
+  assert.strictEqual((await call(job.body.clip.videoUrl, { cookie: ed })).status, 200);
+});
+
 test("only a signed Stripe webhook changes a plan", async () => {
   const cookie = await signup("di@example.com");
   const { id } = (await call("/api/auth/me", { cookie })).json.user;

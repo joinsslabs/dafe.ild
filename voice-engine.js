@@ -25,6 +25,7 @@ function pickVoice(voice, soulId) {
 let kokoro = null;
 async function kokoroSpeak(text, voice, file) {
   if (process.env.DAFEILD_OFFLINE === "1") throw new Error("Offline mode: the voice model is disabled.");
+  if (process.env.DAFEILD_LOCAL_VOICE === "0") throw new Error("The free voice is off on this server. Add an OpenAI key to use speech.");
   kokoro ||= import("kokoro-js")
     .then(({ KokoroTTS }) => KokoroTTS.from_pretrained("onnx-community/Kokoro-82M-v1.0-ONNX", { dtype: "q8", device: "cpu" }))
     .catch((err) => {
