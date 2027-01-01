@@ -141,3 +141,15 @@ test("the gallery makes standalone scenes and appends them to the movie on reque
   const { timeline } = await post("/api/timeline", { action: "append", clipId: clip.id });
   assert.strictEqual(timeline.at(-1).clipId, clip.id);
 });
+
+test("a photo character starts its scenes from the photo, and deleting it removes the photo", async () => {
+  const post = async (url, body) => (await fetch(BASE + url, { method: "POST", body: JSON.stringify(body) })).json();
+  const png = "data:image/png;base64," + fs.readFileSync(path.join(__dirname, "..", "public", "icons", "icon-192.png")).toString("base64");
+  assert.match((await post("/api/soul-id", { name: "Bad", photoDataUrl: "data:text/html;base64,aGk=" })).error, /PNG, JPEG or WebP/);
+  const { soul } = await post("/api/soul-id", { name: "Mira", photoDataUrl: png });
+  assert.strictEqual((await fetch(BASE + soul.photoUrl)).status, 200);
+  const { clip } = await post("/api/generate", { standalone: true, prompt: "waving hello", durationSec: 2, soulId: soul.id });
+  assert.match(clip.providerUsed, /keyframe/i);
+  await fetch(`${BASE}/api/soul-id/${soul.id}`, { method: "DELETE" });
+  assert.strictEqual((await fetch(BASE + soul.photoUrl)).status, 404);
+});

@@ -258,6 +258,7 @@ function renderMovie() {
 
 function renderSouls() {
   $("souls").replaceChildren(...data.soulIds.map((s) => el("article", { className: "soul" },
+    s.photoUrl ? el("img", { src: s.photoUrl, alt: s.name }) : null,
     el("b", { textContent: s.name }), el("p", { textContent: s.appearancePrompt || s.role }),
     el("button", { className: "pill", textContent: "Delete", onclick: async () => {
       if (!confirm(`Delete ${s.name}?`)) return;
@@ -291,7 +292,13 @@ function wire() {
   document.querySelectorAll("[data-view]").forEach((b) => (b.onclick = () => view(b.dataset.view)));
   document.querySelectorAll("[data-mode]").forEach((b) => (b.onclick = () => setMode(b.dataset.mode)));
   $("model").onchange = updateCost;
-  for (const id of ["photo", "endPhoto"]) $(id).onchange = (e) => e.target.parentElement.classList.toggle("on", e.target.files.length > 0);
+  for (const id of ["photo", "endPhoto", "soulPhoto"]) $(id).onchange = (e) => e.target.parentElement.classList.toggle("on", e.target.files.length > 0);
+  // A photo of a person needs their permission
+  $("soulPhoto").addEventListener("change", (e) => {
+    $("consentRow").hidden = !e.target.files.length;
+    $("consent").required = e.target.files.length > 0;
+  });
+  $("soulForm").addEventListener("reset", () => { $("consentRow").hidden = true; $("consent").required = false; });
 
   $("createForm").onsubmit = async (e) => {
     e.preventDefault();
@@ -348,8 +355,9 @@ function wire() {
   $("soulForm").onsubmit = (e) => {
     e.preventDefault();
     busy(e.submitter, async () => {
-      await api("/api/soul-id", { name: $("soulName").value, appearancePrompt: $("soulLook").value });
+      await api("/api/soul-id", { name: $("soulName").value, appearancePrompt: $("soulLook").value, photoDataUrl: await readImage($("soulPhoto")) });
       e.target.reset();
+      $("soulPhoto").parentElement.classList.remove("on");
       await refresh();
     });
   };

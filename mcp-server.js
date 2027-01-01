@@ -25,6 +25,7 @@ const { stateFile, rendersDir } = require("./paths");
 const {
   callFreeAiLlm,
   executeRealGeneration,
+  withCharacterPhoto,
   recognizeSceneProfile,
   generateAiBridgePrompt,
   stitchClipsIntoMovieMp4
@@ -396,7 +397,8 @@ async function renderClip(args, idPrefix = "clip") {
   if (!args.prompt || !String(args.prompt).trim()) throw new Error("Please provide a scene prompt.");
   const compiled = compileDirectorPrompt(args);
   const id = newClipId(idPrefix);
-  return buildClipRecord(id, args, compiled, await executeRealGeneration(id, compiled, args, buildComfyWorkflowJson));
+  const source = withCharacterPhoto(args, loadState().soulIds);
+  return buildClipRecord(id, args, compiled, await executeRealGeneration(id, compiled, source, buildComfyWorkflowJson));
 }
 
 function compileDirectorPrompt({
@@ -1119,7 +1121,8 @@ async function performSurgicalSceneRetake({
   const take = (target.surgicalRetakeHistory || []).length + 1;
   const segmentId = `${target.id}-segment${take}`;
   const previousFile = `${target.id}-take${take}.mp4`;
-  const gen = await executeRealGeneration(segmentId, compileDirectorPrompt(args), args, buildComfyWorkflowJson);
+  const source = withCharacterPhoto(args, loadState().soulIds);
+  const gen = await executeRealGeneration(segmentId, compileDirectorPrompt(args), source, buildComfyWorkflowJson);
 
   const segmentPath = path.join(rendersDir(), `${segmentId}.mp4`);
   fs.copyFileSync(basePath, path.join(rendersDir(), previousFile));

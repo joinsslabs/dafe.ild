@@ -34,7 +34,7 @@ const {
   saveState,
   updateState
 } = require("./mcp-server");
-const { renderAnimaticPreview, probeExternalMcpServer } = require("./ai-engine");
+const { renderAnimaticPreview, probeExternalMcpServer, saveDataUrlImage } = require("./ai-engine");
 const { cropToVerticalMp4, buildTrailerMp4, getFfmpegBinary } = require("./ffmpeg-engine");
 const { RENDERS_DIR, rendersDir, currentUser, runAs, serverEnv } = require("./paths");
 const accounts = require("./accounts");
@@ -565,6 +565,12 @@ async function handleRequest(req, res) {
         voiceProfile: body.voiceProfile || "Cinematic Studio Sync",
         referenceTags: body.referenceTags || ["Face Lock v3", "Outfit Lock", "Seed Lock"]
       };
+      if (body.photoDataUrl) {
+        if (String(body.photoDataUrl).length > 11 * 1024 * 1024) return sendJson(res, 413, { error: "Use a photo under 8 MB." });
+        const file = saveDataUrlImage(body.photoDataUrl, newSoul.id);
+        if (!file) return sendJson(res, 400, { error: "Use a PNG, JPEG or WebP photo." });
+        newSoul.photoUrl = `/renders/${path.basename(file)}`;
+      }
       state.soulIds.unshift(newSoul);
       saveState(state);
       return sendJson(res, 200, { soul: newSoul, soulIds: state.soulIds });
@@ -573,6 +579,8 @@ async function handleRequest(req, res) {
     if (pathname.startsWith("/api/soul-id/") && req.method === "DELETE") {
       const soulId = pathname.replace("/api/soul-id/", "");
       const state = loadState();
+      const photo = renderFile(state.soulIds.find((s) => s.id === soulId)?.photoUrl);
+      if (photo) fs.rmSync(photo, { force: true });
       state.soulIds = state.soulIds.filter((s) => s.id !== soulId);
       saveState(state);
       return sendJson(res, 200, { soulIds: state.soulIds });

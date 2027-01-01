@@ -95,3 +95,5 @@ h1, h2, h3 { font-family: Sora, "DM Sans", sans-serif; font-weight: 700; }
 .auth-card h1.wordmark { font-weight: 100; font-size: 52px; text-align: center; }
 .dot-i { position: relative; display: inline-block; }
 .dot-i svg { position: absolute; left: 50%; top: 0.18em; width: 0.25em; height: 0.25em; transform: translateX(-38%); fill: var(--blue); }
+.soul img { width: 100%; height: 220px; object-fit: cover; border-radius: 12px; }
+.consent { display: flex; gap: 8px; align-items: center; }

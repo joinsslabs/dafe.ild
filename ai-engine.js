@@ -728,6 +728,16 @@ function saveDataUrlImage(dataUrl, basename) {
 }
 
 /** Tries each provider the user has configured, best match for the chosen model first. */
+/** A character saved with a photo starts its scenes from that photo, unless a start image was chosen. */
+function withCharacterPhoto(args, souls = []) {
+  const soul = souls.find((s) => s.id === args.soulId);
+  if (!soul?.photoUrl || args.keyframeDataUrl) return args;
+  const file = path.join(rendersDir(), path.basename(soul.photoUrl));
+  if (!fs.existsSync(file)) return args;
+  const type = path.extname(file).slice(1).replace("jpg", "jpeg");
+  return { ...args, keyframeDataUrl: `data:image/${type};base64,${fs.readFileSync(file).toString("base64")}` };
+}
+
 async function generateWithProviders(clipId, compiled, body, buildComfyWorkflowJson, keyframes, logs) {
   const keys = body.apiKeys || {};
   const { model } = compiled;
@@ -836,6 +846,11 @@ async function executeRealGeneration(clipId, compiled, body, buildComfyWorkflowJ
     } finally {
       fs.rmSync(wav, { force: true });
     }
+  }
+
+  // Only Fal and the free cloud GPU accept a start image; say so rather than ignore it silently
+  if (keyframes.length && !result.isPreview && result.mode !== "still-mp4" && !/^(Fal|HuggingFace ZeroGPU)/.test(result.providerUsed)) {
+    result.notice = [result.notice, `${result.providerUsed} did not use your photo.`].filter(Boolean).join(" ");
   }
 
   const { durationSec } = await probeMedia(mp4);
@@ -1051,6 +1066,8 @@ async function stitchClipsIntoMovieMp4(movieId, entries) {
 }
 
 module.exports = {
+  withCharacterPhoto,
+  saveDataUrlImage,
   callFreeAiLlm,
   callGradioSpace,
   dispatchFreeCloudGpu,

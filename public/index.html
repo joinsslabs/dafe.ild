@@ -83,6 +83,9 @@
       <form class="prompt" id="soulForm">
         <input id="soulName" required maxlength="60" placeholder="Name" aria-label="Name">
         <textarea id="soulLook" required rows="2" placeholder="How do they look? Face, hair, clothes…" aria-label="Appearance"></textarea>
+        <div class="chips"><label class="pill file">＋ Their photo<input type="file" id="soulPhoto" accept="image/png,image/jpeg,image/webp"></label></div>
+        <label class="consent" id="consentRow" hidden><input type="checkbox" id="consent"> This is me, or I have this person's permission.</label>
+        <p class="muted">Scenes with this character start from the photo. This works with Fal and the free cloud GPU; other providers ignore it.</p>
         <div class="go-row"><button class="primary">Save character</button></div>
       </form>
     </section>
