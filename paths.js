@@ -8,7 +8,9 @@ const path = require("path");
 const { AsyncLocalStorage } = require("async_hooks");
 
 const RENDERS_DIR = path.resolve(process.env.DAFEILD_RENDERS_DIR || path.join(__dirname, "public", "renders"));
-const DATA_DIR = path.resolve(process.env.DAFEILD_DATA_DIR || path.join(__dirname, "data"));
+// Hosting panels don't expand "~", so do it here
+const expandHome = (dir) => dir.replace(/^~(?=$|[\\/])/, require("os").homedir());
+const DATA_DIR = path.resolve(expandHome(process.env.DAFEILD_DATA_DIR || path.join(__dirname, "data")));
 fs.mkdirSync(RENDERS_DIR, { recursive: true });
 
 const context = new AsyncLocalStorage();

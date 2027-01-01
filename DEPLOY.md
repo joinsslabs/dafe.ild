@@ -17,7 +17,7 @@ Written for a managed Node.js plan (such as Hostinger's). It has not been tried 
 | `HOST` | `0.0.0.0` |
 | `PUBLIC_URL` | `https://your-subdomain.example.com` |
 | `DAFEILD_ACCOUNTS` | `1` |
-| `DAFEILD_DATA_DIR` | A folder outside the app folder, so a redeploy does not erase accounts and videos |
+| `DAFEILD_DATA_DIR` | `~/dafeild-data` (your home folder, outside the app, so a redeploy does not erase accounts and videos) |
 | `DAFEILD_LOCAL_VOICE` | `0` |
 | `DAFEILD_MAX_RENDERS` | `1` |
 
