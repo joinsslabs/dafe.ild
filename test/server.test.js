@@ -120,3 +120,14 @@ test("billing never activates a plan without Stripe", async () => {
   assert.strictEqual((await call("/api/billing/session?id=cs_test_1")).status, 501);
   assert.strictEqual((await call("/api/billing/session?id=../x")).status, 400);
 });
+
+test("app icons and manifest are served with the right types", async () => {
+  const types = { "/favicon.ico": "image/x-icon", "/icons/favicon.svg": "image/svg+xml", "/icons/apple-touch-icon.png": "image/png", "/site.webmanifest": "application/manifest+json" };
+  for (const [url, type] of Object.entries(types)) {
+    const res = await fetch(BASE + url);
+    assert.deepStrictEqual([res.status, res.headers.get("content-type")], [200, type], url);
+  }
+  const manifest = await (await fetch(`${BASE}/site.webmanifest`)).json();
+  assert.strictEqual(manifest.short_name, "Dafeild");
+  for (const icon of manifest.icons) assert.strictEqual((await fetch(BASE + icon.src)).status, 200, icon.src);
+});
