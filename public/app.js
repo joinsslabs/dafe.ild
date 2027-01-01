@@ -35,7 +35,7 @@ const state = {
   selectedLutId: "kodak-2383",
   selectedSoundscapeId: "rain-neon",
   isMuted: false,
-  dialogueText: "The signal originates beneath Sector Nine.",
+  dialogueText: "",
   aspectRatio: "2.39:1",
   durationSec: 10,
 
@@ -470,19 +470,28 @@ function bindDirectorControls() {
     state.dialogueText = e.target.value;
   };
 
-  document.getElementById("speakDialogueBtn").onclick = () => {
+  document.getElementById("speakDialogueBtn").onclick = async (event) => {
     const text = dialogueInput.value.trim();
-    if (!text) return;
-    state.isSpeakingLipSync = true;
-    if ("speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(text);
-      utter.pitch = 0.94;
-      utter.rate = 0.96;
-      utter.onend = () => { state.isSpeakingLipSync = false; };
-      window.speechSynthesis.speak(utter);
+    if (!text) return showToast("Type a line of dialogue first.", "warn");
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.textContent = "Loading…";
+    try {
+      const res = await fetch("/api/speak", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, voiceId: document.getElementById("voiceSelect").value, soulId: state.selectedSoulId, apiKeys: state.apiKeys })
+      });
+      if (!res.ok) throw new Error((await res.json()).error);
+      const audio = new Audio(URL.createObjectURL(await res.blob()));
+      audio.volume = state.voiceVolume;
+      await audio.play();
+    } catch (err) {
+      showToast(`Voice preview failed: ${err.message}`, "error");
+    } finally {
+      button.disabled = false;
+      button.textContent = "Speak";
     }
-    setTimeout(() => { state.isSpeakingLipSync = false; }, Math.max(2000, text.length * 70));
   };
 
   // Soul ID Dropdown
@@ -1311,6 +1320,8 @@ async function executeRenderScene() {
       physicsId: state.selectedPhysicsId || "rigid-realism",
       lutId: state.selectedLutId || "kodak-2383",
       dialogueText: document.getElementById("dialogueTextInput")?.value.trim() || "",
+      voiceId: document.getElementById("voiceSelect")?.value || "",
+      voiceVolume: state.voiceVolume,
       keyframeDataUrl: state.referenceImageDataUrl || state.keyframeDataUrl || null,
       endFrameDataUrl: state.endFrameDataUrl || null,
       renderQuality: state.renderQuality,

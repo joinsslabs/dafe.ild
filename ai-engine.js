@@ -19,6 +19,7 @@ const {
   encodeAnimaticMp4,
   stitchRealH264MovieMp4
 } = require("./ffmpeg-engine");
+const voiceEngine = require("./voice-engine");
 const { rendersDir, currentUser, serverEnv } = require("./paths");
 
 // Set DAFEILD_OFFLINE=1 to never contact the free cloud services.
@@ -820,8 +821,26 @@ async function executeRealGeneration(clipId, compiled, body, buildComfyWorkflowJ
   if (!result) result = await renderAnimaticPreview(clipId, compiled, body);
   if (result.isPreview) result.notice = `This is a preview, not AI video. ${why()}`;
 
+  // Providers with native audio already voice the line from the prompt
+  let speech = null;
+  const line = String(body.dialogueText || "").trim();
+  if (line && !/Sora|Veo/i.test(result.providerUsed)) {
+    const wav = path.join(rendersDir(), `${clipId}-voice.wav`);
+    try {
+      const engine = await voiceEngine.speak({ text: line, voice: body.voiceId, soulId: body.soulId, file: wav, apiKeys: body.apiKeys });
+      speech = { engine, ...(await voiceEngine.addVoiceTrack({ videoPath: mp4, voicePath: wav, volume: body.voiceVolume })) };
+      if (speech.cut) result.notice = [result.notice, "The line is longer than the clip, so it was cut off."].filter(Boolean).join(" ");
+    } catch (err) {
+      logs.push(`Voice: ${err.message}`);
+      result.notice = [result.notice, `The dialogue was not spoken. ${err.message}`].filter(Boolean).join(" ");
+    } finally {
+      fs.rmSync(wav, { force: true });
+    }
+  }
+
   const { durationSec } = await probeMedia(mp4);
   return {
+    speech,
     ...result,
     isPreview: Boolean(result.isPreview),
     costUsd: result.isPreview || result.isFree || result.mode === "still-mp4" ? 0 : compiled.model.costPerClipUsd,

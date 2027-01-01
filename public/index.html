@@ -101,7 +101,7 @@
                 </button>
                 <div class="audio-mixer-popover hidden" id="audioMixerPopover">
                   <div class="mixer-slider-group">
-                    <div class="mixer-label-row"><span>🗣️ Voice / Lip-Sync</span><span id="voiceVolVal">100%</span></div>
+                    <div class="mixer-label-row"><span>🗣️ Voice</span><span id="voiceVolVal">100%</span></div>
                     <input type="range" id="voiceVolSlider" min="0" max="100" value="100" class="mini-slider" />
                   </div>
                   <div class="mixer-slider-group">
@@ -500,11 +500,18 @@
               </div>
               <input type="range" id="cameraIntensitySlider" min="10" max="100" value="85" style="width:100%;margin:8px 0 14px;" />
 
-              <label class="section-label">Spoken Dialogue (Lip-Sync)</label>
+              <label class="section-label">Spoken Dialogue (voice only, no lip-sync)</label>
               <div class="dialogue-input-wrap">
-                <input type="text" id="dialogueTextInput" class="studio-input" placeholder="Character dialogue..." value="The signal originates beneath Sector Nine." />
+                <input type="text" id="dialogueTextInput" class="studio-input" placeholder="Type a line to be spoken…" maxlength="500" />
                 <button class="btn-voice-preview" id="speakDialogueBtn" title="Preview voice">Speak</button>
               </div>
+              <select id="voiceSelect" class="studio-input" aria-label="Voice">
+                <option value="">Voice: match the character</option>
+                <option value="female">Woman (American)</option>
+                <option value="male">Man (American)</option>
+                <option value="female-british">Woman (British)</option>
+                <option value="male-british">Man (British)</option>
+              </select>
 
               <div class="drawer-tool-row">
                 <button class="hud-btn" id="toggleGridBtn">Rule of Thirds</button>

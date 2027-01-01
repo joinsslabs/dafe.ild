@@ -29,7 +29,7 @@ function getFfmpegBinary() {
 }
 
 /** Reads duration, frame size and audio presence of a media file (ffmpeg-static ships no ffprobe). */
-function probeMedia(file) {
+function probeMedia(file, { audioOnly = false } = {}) {
   const bin = getFfmpegBinary();
   if (!bin) return Promise.reject(new Error("FFmpeg is not available"));
   return new Promise((resolve, reject) => {
@@ -40,11 +40,11 @@ function probeMedia(file) {
     child.on("close", () => {
       const d = err.match(/Duration: (\d+):(\d+):([\d.]+)/);
       const v = err.match(/Video: .*?\b(\d{2,5})x(\d{2,5})\b/);
-      if (!d || !v) return reject(new Error(`Not a readable video: ${path.basename(file)}`));
+      if (!d || (!v && !audioOnly)) return reject(new Error(`Not a readable video: ${path.basename(file)}`));
       resolve({
         durationSec: +d[1] * 3600 + +d[2] * 60 + +d[3],
-        width: +v[1],
-        height: +v[2],
+        width: v ? +v[1] : 0,
+        height: v ? +v[2] : 0,
         hasAudio: /Stream #.*Audio:/.test(err)
       });
     });
@@ -395,6 +395,7 @@ async function buildTrailerMp4({ clipMp4Paths = [], destMp4Path, totalSec = 15 }
 module.exports = {
   getFfmpegBinary,
   probeMedia,
+  runFfmpeg,
   extractThumbnail,
   processRawDiffusionVideo,
   encodeRealH264Mp4FromFrames,

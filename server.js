@@ -37,6 +37,7 @@ const { renderAnimaticPreview, probeExternalMcpServer } = require("./ai-engine")
 const { cropToVerticalMp4, buildTrailerMp4, getFfmpegBinary } = require("./ffmpeg-engine");
 const { RENDERS_DIR, rendersDir, currentUser, runAs } = require("./paths");
 const accounts = require("./accounts");
+const { speak } = require("./voice-engine");
 const https = require("https");
 
 const PORT = process.env.PORT || 3456;
@@ -420,6 +421,22 @@ async function handleRequest(req, res) {
         timeline: state.timeline,
         alignmentReport
       });
+    }
+
+    // Preview a line of dialogue in the chosen voice
+    if (pathname === "/api/speak" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const wav = path.join(rendersDir(), `speak-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}.wav`);
+      try {
+        await speak({ text: body.text, voice: body.voiceId, soulId: body.soulId, file: wav, apiKeys: body.apiKeys });
+        const audio = fs.readFileSync(wav);
+        res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": audio.length, "Cache-Control": "no-store" });
+        return res.end(audio);
+      } catch (err) {
+        return sendJson(res, 502, { error: err.message });
+      } finally {
+        fs.rmSync(wav, { force: true });
+      }
     }
 
     // 2b. Save Recorded Video File (.mp4 or .webm) to Disk

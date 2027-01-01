@@ -38,6 +38,12 @@ Add keys in the app under **Cloud GPU & Keys** (kept in your browser), or as env
 
 **There is no login.** The server only accepts connections from your own computer. If you set `HOST` to share it, put it behind something that handles authentication.
 
+## Spoken dialogue
+
+Type a line and it is spoken in the clip, over the existing sound. It uses OpenAI speech if you have a key,
+otherwise the free Kokoro voice model on your computer (installed by `npm install`, about 400MB, plus a
+90MB model downloaded the first time). Mouth movements are not synced.
+
 ## Accounts
 
 Accounts turn on by themselves when `HOST` lets other machines connect, or with `DAFEILD_ACCOUNTS=1`.

@@ -374,6 +374,8 @@ function buildClipRecord(id, args, compiled, gen) {
     physics: compiled.physics,
     lut: compiled.lut,
     dialogueText: (args.dialogueText || "").trim(),
+    voiceId: args.voiceId || "",
+    speech: gen.speech || null,
     frameUrl: gen.frameUrl || null,
     videoUrl: gen.videoUrl,
     mp4Url: gen.mp4Url,
@@ -595,9 +597,14 @@ const MCP_TOOLS = [
           type: "string",
           description: "Optional Soul ID for persistent character identity across cuts (e.g. 'soul-kaelen', 'soul-elara')."
         },
+        voiceId: {
+          type: "string",
+          enum: ["female", "male", "female-british", "male-british"],
+          description: "Optional voice for the spoken dialogue."
+        },
         dialogueText: {
           type: "string",
-          description: "Optional character spoken dialogue for Lip-Sync & Web Speech synthesis."
+          description: "Optional line spoken aloud in the clip (up to 500 characters). Mouth movements are not synced."
         },
         durationSec: {
           type: "number",
@@ -1105,6 +1112,10 @@ async function performSurgicalSceneRetake({
     durationSec: end - start,
     apiKeys
   };
+  // A retake that covers the spoken line has to speak it again
+  if (start < (target.speech?.speechEndSec || 0)) {
+    Object.assign(args, { dialogueText: target.dialogueText, voiceId: target.voiceId });
+  }
   const take = (target.surgicalRetakeHistory || []).length + 1;
   const segmentId = `${target.id}-segment${take}`;
   const previousFile = `${target.id}-take${take}.mp4`;
