@@ -61,6 +61,7 @@ const MIME_TYPES = {
   ".ico": "image/x-icon",
   ".webmanifest": "application/manifest+json",
   ".png": "image/png",
+  ".woff2": "font/woff2",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",

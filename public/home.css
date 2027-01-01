@@ -1,10 +1,14 @@
+@font-face { font-family: "Sora"; font-weight: 100; font-display: swap; src: url(/fonts/sora-latin-100-normal.woff2) format("woff2"); }
+@font-face { font-family: "Sora"; font-weight: 700; font-display: swap; src: url(/fonts/sora-latin-700-normal.woff2) format("woff2"); }
+@font-face { font-family: "DM Sans"; font-weight: 500; font-display: swap; src: url(/fonts/dm-sans-latin-500-normal.woff2) format("woff2"); }
+@font-face { font-family: "DM Sans"; font-weight: 700; font-display: swap; src: url(/fonts/dm-sans-latin-700-normal.woff2) format("woff2"); }
 :root { --bg: #f6f5f2; --ink: #0d1117; --line: #e4e2dc; --muted: #6b7080; --blue: #0062ff; }
 * { box-sizing: border-box; margin: 0; }
 [hidden] { display: none !important; }
-body { background: var(--bg); color: var(--ink); font: 500 14px/1.45 Inter, system-ui, -apple-system, sans-serif; padding-bottom: 60px; }
+body { background: var(--bg); color: var(--ink); font: 500 14px/1.45 "DM Sans", system-ui, -apple-system, sans-serif; padding-bottom: 60px; }
 button, input, select, textarea { font: inherit; color: inherit; }
 .top { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 18px clamp(14px, 3vw, 48px); }
-.brand { display: flex; align-items: center; gap: 10px; font-size: 21px; font-weight: 800; letter-spacing: -0.5px; color: inherit; text-decoration: none; }
+.brand { font-size: 36px; color: inherit; text-decoration: none; }
 .top nav { display: flex; gap: 8px; margin: 0 auto; }
 .top-right { display: flex; gap: 8px; }
 main { max-width: 1300px; margin: 0 auto; padding: 0 clamp(14px, 3vw, 48px); }
@@ -86,3 +90,8 @@ dialog.auth-card:not([open]) { display: none; }
 @media (prefers-reduced-motion: reduce) { .card.waiting { animation: none; } }
 .ideas { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 14px; }
 #movieCount:not(:empty) { margin-left: 4px; }
+h1, h2, h3 { font-family: Sora, "DM Sans", sans-serif; font-weight: 700; }
+.wordmark { font-family: Sora, sans-serif; font-weight: 100; letter-spacing: -0.02em; line-height: 1.3; }
+.auth-card h1.wordmark { font-weight: 100; font-size: 52px; text-align: center; }
+.dot-i { position: relative; display: inline-block; }
+.dot-i svg { position: absolute; left: 50%; top: 0.18em; width: 0.25em; height: 0.25em; transform: translateX(-38%); fill: var(--blue); }

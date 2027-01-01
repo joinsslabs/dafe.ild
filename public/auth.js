@@ -34,8 +34,7 @@ function showSignIn(signupOpen) {
   screen.className = "auth-screen";
   screen.innerHTML = `
     <form class="auth-card">
-      <img src="/icons/icon-192.png" alt="" width="64" height="64">
-      <h1>Dafeild</h1>
+      <h1 class="wordmark" aria-label="Dafeild">dafe<span class="dot-i">ı<svg viewBox="0 0 14 16" aria-hidden="true"><path d="M0 0L14 8L0 16Z"/></svg></span>ld</h1>
       <label>Email<input name="email" type="email" autocomplete="email" required></label>
       <label>Password<input name="password" type="password" minlength="8" maxlength="200" autocomplete="current-password" required></label>
       <p class="auth-error" role="alert"></p>
