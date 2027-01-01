@@ -38,6 +38,11 @@ Add keys in the app under **Cloud GPU & Keys** (kept in your browser), or as env
 
 **There is no login.** The server only accepts connections from your own computer. If you set `HOST` to share it, put it behind something that handles authentication.
 
+## The two screens
+
+`/` is the gallery: create a scene or a short script, remix, retake, and build a movie.
+`/studio.html` is the advanced studio with the model catalog, ComfyUI export, MCP hub and plans.
+
 ## Spoken dialogue
 
 Type a line and it is spoken in the clip, over the existing sound. It uses OpenAI speech if you have a key,

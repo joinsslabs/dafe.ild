@@ -131,3 +131,13 @@ test("app icons and manifest are served with the right types", async () => {
   assert.strictEqual(manifest.short_name, "Dafeild");
   for (const icon of manifest.icons) assert.strictEqual((await fetch(BASE + icon.src)).status, 200, icon.src);
 });
+
+test("the gallery makes standalone scenes and appends them to the movie on request", async () => {
+  const post = async (url, body) => (await fetch(BASE + url, { method: "POST", body: JSON.stringify(body) })).json();
+  const before = (await (await fetch(`${BASE}/api/catalog`)).json()).timeline.length;
+  const { clip } = await post("/api/generate", { standalone: true, prompt: "a paper boat", durationSec: 2, soulId: null });
+  assert.strictEqual(clip.soul, null);
+  assert.strictEqual((await (await fetch(`${BASE}/api/catalog`)).json()).timeline.length, before);
+  const { timeline } = await post("/api/timeline", { action: "append", clipId: clip.id });
+  assert.strictEqual(timeline.at(-1).clipId, clip.id);
+});

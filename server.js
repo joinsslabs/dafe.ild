@@ -28,6 +28,7 @@ const {
   performSurgicalSceneRetake,
   renderClip,
   saveTimelineArrangement,
+  timelineEntry,
   clampDuration,
   loadState,
   saveState,
@@ -35,7 +36,7 @@ const {
 } = require("./mcp-server");
 const { renderAnimaticPreview, probeExternalMcpServer } = require("./ai-engine");
 const { cropToVerticalMp4, buildTrailerMp4, getFfmpegBinary } = require("./ffmpeg-engine");
-const { RENDERS_DIR, rendersDir, currentUser, runAs } = require("./paths");
+const { RENDERS_DIR, rendersDir, currentUser, runAs, serverEnv } = require("./paths");
 const accounts = require("./accounts");
 const { speak } = require("./voice-engine");
 const https = require("https");
@@ -395,6 +396,7 @@ async function handleRequest(req, res) {
         alignmentReport,
         movies: state.movies || [],
         mcpTools: MCP_TOOLS,
+        paidKeysOnServer: ["GEMINI_API_KEY", "OPENAI_API_KEY", "RUNWAY_API_KEY", "FAL_KEY", "REPLICATE_API_TOKEN"].some((k) => serverEnv()[k]),
         connectedMcpServers: state.connectedMcpServers || [],
         mcpServerConfigPath: currentUser() ? null : path.join(__dirname, "mcp-server.js")
       });
@@ -405,6 +407,13 @@ async function handleRequest(req, res) {
       const body = await readJsonBody(req);
       if (!body.prompt || !body.prompt.trim()) {
         return sendJson(res, 400, { error: "Please provide a scene prompt." });
+      }
+
+      // The gallery makes standalone scenes: no story alignment, and nothing is added to the movie
+      if (body.standalone) {
+        const newClip = await renderClip({ ...body, durationSec: clampDuration(body.durationSec, 8) });
+        const { state } = updateState((fresh) => fresh.generations.unshift(newClip));
+        return sendJson(res, 200, { clip: newClip, generations: state.generations });
       }
 
       const args = alignIncomingSceneToScript({ ...body, durationSec: clampDuration(body.durationSec, 10) }, loadState());
@@ -619,6 +628,14 @@ async function handleRequest(req, res) {
         saveState(state);
         return sendJson(res, 200, { timeline: state.timeline });
       }
+      if (body.action === "append") {
+        const added = state.generations.find((g) => g.id === body.clipId);
+        if (!added) return sendJson(res, 404, { error: "Clip not found" });
+        state.timeline.push(timelineEntry(added));
+        state.timelineManual = true;
+        saveState(state);
+        return sendJson(res, 200, { timeline: state.timeline });
+      }
       if (body.action === "arrange") {
         saveTimelineArrangement(state, body.items);
         saveState(state);
@@ -701,8 +718,8 @@ async function handleRequest(req, res) {
         mode: "subscription",
         "line_items[0][price]": priceId,
         "line_items[0][quantity]": "1",
-        success_url: `${origin}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${origin}/?checkout=cancel`,
+        success_url: `${origin}/studio.html?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${origin}/studio.html?checkout=cancel`,
         "metadata[planId]": planId,
         "subscription_data[metadata][planId]": planId,
         ...(currentUser() && {

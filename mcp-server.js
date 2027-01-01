@@ -1436,6 +1436,7 @@ module.exports = {
   performSurgicalSceneRetake,
   renderClip,
   saveTimelineArrangement,
+  timelineEntry,
   clampDuration,
   loadState,
   saveState,
